@@ -259,9 +259,70 @@
    }catch(e){failures.set(key,e.message);statuses.set(key,'保存できません：'+e.message);note.textContent='保存できません：'+e.message;}
   });pending=task;return task;
  }
- window.flushParameterSaves=async()=>{const active=document.activeElement;if(active?.matches('#modelParameters [data-parameter]'))active.dispatchEvent(new Event('change'));await pending;const failure=failures.get(currentModel()+':'+view)||failures.get(currentModel()+':files')||failures.get(currentModel()+':upsamplers');if(failure)throw Error('パラメータを保存できていません：'+failure);};
- function renderParameters(){const model=data.models.find(m=>m.id===currentModel());syncSizeControls(model);const qwen=model?.backend==='qwen21';el('characterGroup').classList.toggle('hidden',!qwen||!['chat','explore','inspire'].includes(view));panel.replaceChildren();panel.hidden=!['chat','edit','explore','inspire'].includes(view);if(panel.hidden)return;
+ window.flushParameterSaves=async()=>{const active=document.activeElement;if(active?.matches('#modelParameters [data-parameter]'))active.dispatchEvent(new Event('change'));await pending;const failure=failures.get(currentModel()+':'+view+':modifiers')||failures.get(currentModel()+':'+view)||failures.get(currentModel()+':files')||failures.get(currentModel()+':upsamplers');if(failure)throw Error('パラメータを保存できていません：'+failure);};
+ const modifierDrafts=new Map();
+ const modifierModal=document.createElement('div');modifierModal.className='modalBackdrop';
+ const modifierBox=document.createElement('div');modifierBox.className='modal';modifierBox.setAttribute('role','dialog');modifierBox.setAttribute('aria-modal','true');modifierBox.setAttribute('aria-label','LoRA・キーワード');
+ modifierModal.append(modifierBox);document.body.append(modifierModal);
+ let modifierOpener=null;
+ function closeModifiers(){modifierModal.classList.remove('open');modifierOpener?.focus();}
+ modifierModal.addEventListener('click',e=>{if(e.target===modifierModal)closeModifiers();});
+ modifierModal.addEventListener('keydown',e=>{if(e.key==='Escape'){closeModifiers();return;}if(e.key==='Tab'){const items=[...modifierBox.querySelectorAll('button,input,textarea,select')].filter(n=>!n.disabled);const first=items[0],last=items.at(-1);if(e.shiftKey&&document.activeElement===first){e.preventDefault();last?.focus();}else if(!e.shiftKey&&document.activeElement===last){e.preventDefault();first?.focus();}}});
+ function modifierDefaults(mode){return {keywords:'',negative_prompt:'',loras:[]};}
+ function modifierValue(model,mode){const key=model.id+':'+mode;if(!modifierDrafts.has(key)){const value=structuredClone(model.mode_modifiers?.[mode]||modifierDefaults(mode));modifierDrafts.set(key,value);}return modifierDrafts.get(key);}
+ function renderModifierButton(model){
+  if(model.backend==='user_workflow')return;
+  const mode=view,value=modifierValue(model,mode);
+  const b=button('LoRA・キーワード',()=>{modifierOpener=b;openModifiers(model,mode,value);});b.style.width='100%';b.style.marginBottom='14px';panel.append(b);
+ }
+ function openModifiers(model,mode,value){
+  const failureKey=model.id+':'+mode+':modifiers';
+  modifierBox.replaceChildren();
+  const title=document.createElement('div');title.className='modalTitle';title.textContent='LoRA・キーワード';modifierBox.append(title);
+  const hint=document.createElement('p');hint.className='sub';hint.textContent=model.label+' ／ このモデル・モード専用。変更は自動保存されます。キーワード・ネガティブプロンプトはLLMに渡さず、プロンプト拡張後に画像モデルへ直接追加します。既定のネガティブがある場合は残します。';modifierBox.append(hint);
+  const note=document.createElement('p');note.className='sub';note.setAttribute('role','status');note.textContent=failures.get(failureKey)||'';
+  function save(){const snapshot=structuredClone(value);note.textContent='保存中…';pending=pending.then(async()=>{try{const result=await api('/api/model-settings',{id:model.id,parameter_mode:mode,modifiers:snapshot});data.models=data.models.map(m=>m.id===model.id?result.model:m);failures.delete(failureKey);note.textContent='保存しました';}catch(e){failures.set(failureKey,e.message);note.textContent='保存できません：'+e.message;}});}
+  const common=document.createElement('textarea');common.rows=3;common.maxLength=10000;common.value=value.keywords;common.placeholder='例：soft lighting, detailed texture';field(modifierBox,'固定キーワード',common);common.oninput=()=>{value.keywords=common.value;save();};
+  if(['sdxl','anima','qwen21'].includes(model.backend)){
+   const negative=document.createElement('textarea');negative.rows=3;negative.maxLength=10000;negative.value=value.negative_prompt||'';negative.placeholder='例：blurry, unwanted text';
+   field(modifierBox,'ネガティブプロンプト',negative);negative.oninput=()=>{value.negative_prompt=negative.value;save();};
+   const negativeHint=document.createElement('p');negativeHint.className='sub';
+   const group=mode==='edit'&&model.edit_sampling?'edit_sampling':'sampling';
+   const sampling={...model[group],...(model.mode_parameters?.[mode]||{}),...(drafts.get(model.id+':'+mode)||{})};
+   negativeHint.textContent=Number(sampling.cfg)===1?'現在はCFG 1のため、通常ネガティブは効きません。Turbo・蒸留モデルのCFG変更は推奨設定を確認してください。':'';negativeHint.hidden=!negativeHint.textContent;
+   modifierBox.append(negativeHint);
+  }else{
+   const unsupported=document.createElement('p');unsupported.className='sub';unsupported.textContent='このモデルの現行ワークフローは通常のネガティブプロンプトに対応していません。';modifierBox.append(unsupported);
+  }
+  if(['sdxl','anima'].includes(model.backend)){
+   const help=document.createElement('p');help.className='sub';help.textContent='選択中のモデルに対応したLoRAを指定してください。';modifierBox.append(help);
+   const rows=document.createElement('div');modifierBox.append(rows);
+   function drawRows(){rows.replaceChildren();for(const [i,item] of value.loras.entries()){
+    const row=document.createElement('section');row.className='modelSettingsCard';row.style.margin='12px 0';rows.append(row);
+    const controls=document.createElement('div');controls.style.cssText='display:flex;align-items:center;gap:12px;margin-bottom:10px';row.append(controls);
+    const remove=button('×',()=>{value.loras.splice(i,1);save();drawRows();});remove.setAttribute('aria-label','LoRA '+(i+1)+' を削除');remove.title='このLoRAを削除';remove.classList.add('danger');remove.style.cssText='display:inline-flex;align-items:center;justify-content:center;width:30px;height:30px;flex:0 0 30px;border-radius:6px;font-size:22px;line-height:1;padding:0;margin:0';controls.append(remove);
+    const on=document.createElement('input');on.type='checkbox';on.checked=item.enabled;on.style.cssText='width:auto;margin:0';const onLabel=document.createElement('label');onLabel.style.cssText='display:flex;align-items:center;gap:6px';onLabel.append(on,document.createTextNode('有効'));controls.append(onLabel);on.onchange=()=>{item.enabled=on.checked;save();};
+    const name=select(data.loras||[],item.name);field(row,'LoRA '+(i+1),name);name.onchange=()=>{item.name=name.value;save();};
+    const strength=document.createElement('input');strength.type='range';strength.min=-2;strength.max=2;strength.step=0.05;strength.value=item.strength;strength.style.cssText='width:100%;min-width:0';strength.setAttribute('aria-label','LoRA '+(i+1)+' の強度');
+    const strengthValue=document.createElement('output');strengthValue.textContent=Number(item.strength).toFixed(2);strengthValue.style.cssText='min-width:44px;text-align:right;font-variant-numeric:tabular-nums';
+    const strengthRow=document.createElement('div');strengthRow.style.cssText='display:flex;align-items:center;gap:10px';strengthRow.append(strength,strengthValue);field(row,'強度',strengthRow);
+    strength.oninput=()=>{item.strength=Number(strength.value);strengthValue.textContent=item.strength.toFixed(2);save();};
+    const words=document.createElement('textarea');words.rows=2;words.maxLength=10000;words.value=item.keywords;field(row,'追加キーワード／トリガーワード',words);words.oninput=()=>{item.keywords=words.value;save();};
+   }}
+   drawRows();
+   const chooser=document.createElement('select');chooser.className='select';
+   function fillChooser(){chooser.replaceChildren();const empty=document.createElement('option');empty.value='';empty.textContent='追加するLoRAを選択';chooser.append(empty);for(const name of data.loras||[]){const option=document.createElement('option');option.value=option.textContent=name;chooser.append(option);}}
+   fillChooser();field(modifierBox,'LoRAを追加',chooser);
+   modifierBox.append(button('選択したLoRAを追加',()=>{if(!chooser.value){note.textContent='LoRAを選択してください。';return;}if(value.loras.length>=16){note.textContent='LoRAは16個までです。';return;}value.loras.push({name:chooser.value,enabled:true,strength:1,keywords:''});save();drawRows();}));
+   modifierBox.append(button('LoRA一覧を更新',async()=>{note.textContent='取得中…';try{const result=await api('/api/model-settings');if(!result.connected)throw Error(result.error||'ComfyUIに接続できません。');data.loras=result.loras||[];fillChooser();drawRows();note.textContent=data.loras.length?'一覧を更新しました。':'LoRAがありません。ComfyUIのlorasフォルダーに配置してください。';}catch(e){note.textContent=e.message;}}));
+  }
+  const actions=document.createElement('div');actions.className='modalActions';actions.append(button('閉じる',closeModifiers));modifierBox.append(note,actions);
+  modifierModal.classList.add('open');common.focus();
+ }
+
+ function renderParameters(){modifierModal.classList.remove('open');const model=data.models.find(m=>m.id===currentModel());syncSizeControls(model);const qwen=model?.backend==='qwen21';el('characterGroup').classList.toggle('hidden',!qwen||!['chat','explore','inspire'].includes(view));panel.replaceChildren();panel.hidden=!['chat','edit','explore','inspire'].includes(view);if(panel.hidden)return;
   if(!model){panel.textContent='パラメータを読み込んでいます…';return;}const customWorkflow=model.backend==='user_workflow';if(customWorkflow){const note=document.createElement('p');note.className='sub';note.textContent='新規生成専用。Steps・CFG・モデルファイルは登録JSONの値を使用します。サイズ・seedも入力先を指定した場合のみ変更します。未指定のseedでは同じ結果になることがあります。';panel.append(note);if(!model.bindings?.seed)return;}
+  renderModifierButton(model);
   const mode=view,group=mode==='edit'&&model.edit_sampling?'edit_sampling':'sampling',key=model.id+':'+mode;
   const values=drafts.get(key)||{...model[group],...(model.mode_parameters?.[mode]||{})};drafts.set(key,values);
   const heading=document.createElement('div');heading.className='label';heading.textContent=mode==='edit'?'編集パラメータ':'生成パラメータ';panel.append(heading);

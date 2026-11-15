@@ -1,6 +1,7 @@
 from storage_paths import DATA_DIR
 """Model profiles, local overrides and ComfyUI capability checks (stdlib only)."""
 import user_workflows
+import lora_keywords
 import copy
 import json
 import math
@@ -93,6 +94,11 @@ def get(model_id, parameter_mode=None):
             model[key].update(override.get(key, {}))
     if model['backend'] in ('qwen21', 'flux3'):
         model['upsamplers'] = {'generate': '', 'edit': '', **model.get('upsamplers', {}), **override.get('upsamplers', {})}
+    model['mode_modifiers'] = copy.deepcopy(override.get('mode_modifiers', {}))
+    model['_parameter_mode'] = parameter_mode
+    model['image_modifiers'] = model['mode_modifiers'].get(parameter_mode, lora_keywords.defaults(parameter_mode))
+    if model['backend'] != 'user_workflow':
+        model['image_modifiers'] = lora_keywords.validate(model['image_modifiers'], model['backend'])
     model['mode_parameters'] = copy.deepcopy(override.get('mode_parameters', {}))
     if parameter_mode is not None:
         if parameter_mode not in ('chat', 'edit', 'explore', 'inspire'):
@@ -145,6 +151,16 @@ def check(model, info):
                     errors.append('アップサンプラーに必要なノードがありません: ' + node)
             if filename not in choices(info, 'CLIPLoader', 'clip_name'):
                 errors.append(('新規生成' if mode == 'generate' else '編集') + '用アップサンプラーが見つかりません: ' + filename)
+    selected = lora_keywords.active(model)
+    if selected:
+        loader = 'LoraLoader' if model['backend']=='sdxl' else 'LoraLoaderModelOnly'
+        if loader not in info:
+            errors.append('LoRAに必要なノードがありません: ' + loader)
+        for item in selected:
+            if item['name'] not in choices(info, loader, 'lora_name'):
+                errors.append('LoRAが見つかりません: ' + item['name'])
+    if lora_keywords.keywords(model) and (model['backend']=='flux3' or model.get('upsamplers', {}).get('edit' if model.get('_parameter_mode')=='edit' else 'generate')) and 'StringConcatenate' not in info:
+        errors.append('キーワード追加に必要なノードがありません: StringConcatenate')
     return {'ready': not errors, 'errors': errors}
 
 def status(url):
@@ -152,6 +168,7 @@ def status(url):
     try:
         info = inventory(url)
         return {'connected': True, 'url': url, 'files': {key: choices(info, *spec) for key, spec in {**FILE_INPUTS, **CHECKPOINT_INPUTS}.items()},
+                'loras': sorted(set(choices(info, 'LoraLoader', 'lora_name') + choices(info, 'LoraLoaderModelOnly', 'lora_name'))),
                 'edit_samplers': choices(info, 'KSamplerSelect', 'sampler_name'),
                 'samplers': choices(info, 'KSampler', 'sampler_name'), 'schedulers': choices(info, 'KSampler', 'scheduler'),
                 'models': [{**m, 'check': check(m, info)} for m in models]}
@@ -208,6 +225,8 @@ def validate_values(model):
 def save(body, url):
     if 'action' in body:
         return manage_custom(body, url)
+    if 'modifiers' in body:
+        return save_modifiers(body)
     if 'parameter_mode' in body:
         return save_mode(body)
     model_id = body.get('id')
@@ -289,3 +308,18 @@ def save_mode(body):
         temporary.write_text(json.dumps(settings, ensure_ascii=False, indent=2), encoding='utf-8')
         temporary.replace(SETTINGS)
     return {'saved':True, 'model':get(model_id)}
+
+
+def save_modifiers(body):
+    mode=body.get('parameter_mode')
+    if mode not in lora_keywords.MODES:
+        raise ValueError('パラメータのモードが不正です。')
+    with LOCK:
+        model=get(body.get('id'))
+        value=lora_keywords.validate(body['modifiers'], model['backend'])
+        settings=overrides()
+        settings.setdefault(model['id'],{}).setdefault('mode_modifiers',{})[mode]=value
+        temporary=SETTINGS.with_suffix('.tmp')
+        temporary.write_bytes(json.dumps(settings,ensure_ascii=False,indent=2).encode('utf-8'))
+        temporary.replace(SETTINGS)
+    return {'saved':True,'model':get(model['id'])}

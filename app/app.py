@@ -18,6 +18,7 @@ from concurrent.futures import Future
 IMAGE_PROMPT = ContextVar("image_prompt", default=None)
 import model_registry
 import image_workflows
+import lora_keywords
 
 HERE = Path(__file__).resolve().parent
 Z_WORKFLOW_FILE = HERE / "workflows" / "image_z_image_turbo.json"
@@ -996,6 +997,7 @@ def generate_z_image(prompt, width, height, mode="new", source_image=None, mask_
             wf["57:3"]["inputs"]["latent_image"] = ["101", 0]
             wf["57:3"]["inputs"]["denoise"] = max(0.05, min(1.0, float(img2img_denoise)))
 
+    wf = lora_keywords.apply(wf, profile)
     queued = http_json(comfy_url() + "/prompt", {"prompt": wf}, timeout=60)
     pid = queued.get("prompt_id")
     if not pid:
@@ -1043,7 +1045,9 @@ def qwen_prompt_with_refs(prompt, ref_count):
 _qwen_base_nodes = image_workflows._qwen_base_nodes
 
 
-def queue_and_wait(wf, timeout=600, output_node=None):
+def queue_and_wait(wf, timeout=600, output_node=None, profile=None):
+    if profile is not None:
+        wf = lora_keywords.apply(wf, profile)
     queued = http_json(comfy_url() + "/prompt", {"prompt": wf}, timeout=60)
     pid = queued.get("prompt_id")
     if not pid:
@@ -1094,7 +1098,7 @@ def generate_qwen_image(prompt, width, height, mode="new", source_image=None, ma
     IMAGE_PROMPT.set(prompt)
     if is_edit and profile.get("workflows", {}).get("edit"):
         wf = image_workflows.build_turbo_edit(prompt, seed, source_name, profile)
-        return queue_and_wait(wf)
+        return queue_and_wait(wf, profile=profile)
 
     wf, next_id = _qwen_base_nodes(prompt, width, height, seed, char_refs, source_name, profile)
 
@@ -1111,7 +1115,7 @@ def generate_qwen_image(prompt, width, height, mode="new", source_image=None, ma
                "class_type": "KSampler", "_meta": {"title": profile["label"] + " Sampler"}}
     wf["8"] = {"inputs": {"samples": ["7", 0], "vae": ["4", 0]}, "class_type": "VAEDecode", "_meta": {"title": "Decode"}}
     wf["9"] = {"inputs": {"filename_prefix": "FlashNext_Qwen21", "images": ["8", 0]}, "class_type": "SaveImage", "_meta": {"title": "Save"}}
-    return queue_and_wait(wf)
+    return queue_and_wait(wf, profile=profile)
 
 
 def generate_image(prompt, width, height, mode="new", source_image=None, mask_data=None, marked_image_data=None, img2img_denoise=0.70, character=None, model="qwen21_turbo", parameter_mode=None, image_batch=None, edit_region=None):
@@ -1132,7 +1136,7 @@ def generate_image(prompt, width, height, mode="new", source_image=None, mask_da
     with image_resources(model, mode, width, height, image_batch):
         if profile["backend"] == "user_workflow":
             wf = model_registry.user_workflows.build(profile, prompt, width, height, generation_seed(profile))
-            return queue_and_wait(wf, timeout=1200, output_node=profile['output_node'])
+            return queue_and_wait(wf, profile=profile, timeout=1200, output_node=profile['output_node'])
         if profile["backend"] == "sdxl":
             if mode not in ("new", "full", "inpaint"):
                 raise ValueError("SDXLの編集モードが不正です。")
@@ -1147,7 +1151,7 @@ def generate_image(prompt, width, height, mode="new", source_image=None, mask_da
                 data = mask_data.split(",", 1)[-1]
                 mask_name = upload_bytes_to_comfy(base64.b64decode(data, validate=True), "scenelab_sdxl_mask.png")
             wf = image_workflows.build_sdxl(prompt, width, height, generation_seed(profile), profile, source_name, img2img_denoise, mask_name)
-            return queue_and_wait(wf, timeout=1200, output_node="7")
+            return queue_and_wait(wf, profile=profile, timeout=1200, output_node="7")
         if profile["backend"] == "flux3":
             if mode not in ("new", "full", "inpaint"):
                 raise ValueError("FLUX 3 Kleinの編集モードが不正です。")
@@ -1157,7 +1161,7 @@ def generate_image(prompt, width, height, mode="new", source_image=None, mask_da
                     raise ValueError("編集元画像を選択してください。")
                 source_name = upload_bytes_to_comfy(get_previous_image_bytes(source_image), "scenelab_flux3_source.png")
             wf = image_workflows.build_flux3(prompt, width, height, generation_seed(profile), profile, source_name, edit_region)
-            return queue_and_wait(wf, timeout=1200, output_node="9")
+            return queue_and_wait(wf, profile=profile, timeout=1200, output_node="9")
         if profile["backend"] == "anima":
             if mode not in ("new", "full", "inpaint"):
                 raise ValueError("Animaの編集モードが不正です。")
@@ -1173,7 +1177,7 @@ def generate_image(prompt, width, height, mode="new", source_image=None, mask_da
                     raise ValueError("編集元画像を選択してください。")
                 source_name = upload_bytes_to_comfy(get_previous_image_bytes(source_image), "flashnext_anima_source.png")
             wf = image_workflows.build_anima(prompt, width, height, generation_seed(profile), profile, source_name, img2img_denoise, mask_name)
-            return queue_and_wait(wf, timeout=1200)
+            return queue_and_wait(wf, profile=profile, timeout=1200)
         if profile["backend"] == "z_image":
             return generate_z_image(prompt, width, height, mode, source_image, mask_data, img2img_denoise, character, profile)
         if profile["backend"] == "qwen21":
