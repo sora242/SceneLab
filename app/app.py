@@ -8,10 +8,14 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import os
 import re
+import subprocess
 import exploration
 import inspiration
 import windows_secret
 import gallery_import
+import video
+import video_projects
+import video_export
 from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from concurrent.futures import Future
@@ -27,6 +31,39 @@ LLM_SETTINGS = DATA_DIR / "llm_connection.local.json"
 LLM_SETTINGS_LOCK = threading.Lock()
 LLM_REQUEST_CONNECTION = ContextVar("llm_request_connection", default=None)
 LOCAL_GPU_LOCK = threading.Lock()
+RESOURCE_ACTION_LOCK = threading.Lock()
+RESOURCE_REQUESTS = 0
+MANUAL_UNLOAD_RUNNING = False
+
+
+@contextmanager
+def resource_request():
+    global RESOURCE_REQUESTS
+    with RESOURCE_ACTION_LOCK:
+        if MANUAL_UNLOAD_RUNNING:
+            raise RequestBusyError("アンロード中です。完了してから実行してください。")
+        RESOURCE_REQUESTS += 1
+    try:
+        yield
+    finally:
+        with RESOURCE_ACTION_LOCK:
+            RESOURCE_REQUESTS -= 1
+
+
+@contextmanager
+def manual_unload_access():
+    global MANUAL_UNLOAD_RUNNING
+    with RESOURCE_ACTION_LOCK:
+        job = video.active()
+        if MANUAL_UNLOAD_RUNNING or RESOURCE_REQUESTS or (job and job.get("status") == "running"):
+            raise RequestBusyError("処理中はアンロードできません。完了してから実行してください。")
+        MANUAL_UNLOAD_RUNNING = True
+    try:
+        yield
+    finally:
+        with RESOURCE_ACTION_LOCK:
+            MANUAL_UNLOAD_RUNNING = False
+
 LLM_ACTIVITY_MARKER = object()
 MODE_IMAGE_BATCH = ContextVar("mode_image_batch", default=None)
 MODE_IMAGE_BATCHES = {}
@@ -286,7 +323,8 @@ def wait_for_llm(operation):
 
     def work():
         try:
-            future.set_result(operation(event))
+            with resource_request():
+                future.set_result(operation(event))
         except Exception as exc:
             future.set_exception(exc)
         finally:
@@ -458,28 +496,36 @@ def try_resize_strata_vram(settings, reserve):
             STRATA_ELASTIC_PENDING.discard(settings["url"])
 
 
-def unload_strata_for_image(settings):
+def unload_strata_for_image(settings, strict=False):
     base = settings["url"]
     credentials = llm_credentials_for(base, settings)
     with log_elapsed("Strata unload"):
         try:
             status = llm_http_json(base + "/status", timeout=3, local_control=True, **credentials)
             if not isinstance(status, dict) or status.get("service") != "strata" or status.get("auto_load") is not True:
+                if strict:
+                    raise ValueError("Strataの自動ロード対応を確認できません。")
                 print("[strata] Skipped: server or automatic reload is not supported.", flush=True)
                 return
             if status.get("loaded") is False:
                 return
             if status.get("loaded") is not True:
+                if strict:
+                    raise ValueError("Strataのモデル状態を確認できません。")
                 print("[strata] Skipped: model state is unknown.", flush=True)
                 return
             result = llm_http_json(base + "/unload?wait=3", {}, timeout=20, local_control=True, **credentials)
             if not isinstance(result, dict) or result.get("loaded") is not False:
+                if strict:
+                    raise ValueError("Strataのアンロード完了を確認できません。")
                 print("[strata] Unload could not be confirmed; continuing image generation.", flush=True)
         except (OSError, ValueError) as exc:
+            if strict:
+                raise
             print(f"[strata] Unload skipped or failed; continuing image generation: {exc}", flush=True)
 
 
-def unload_lmstudio_for_image(settings):
+def unload_lmstudio_for_image(settings, strict=False):
     base = urllib.parse.urlsplit(settings["url"])._replace(path="/api/v1/models").geturl()
     credentials = llm_credentials_for(base, settings)
     model_id = settings["model"]
@@ -510,6 +556,8 @@ def unload_lmstudio_for_image(settings):
             elif len(key_instances) == 1:
                 instance_id = next(iter(key_instances))
             else:
+                if strict and (not matching_key or key_instances):
+                    raise ValueError("設定したモデルIDに一致する実行インスタンスを特定できません。")
                 if not matching_key or key_instances:
                     print("[lmstudio] Skipped: no unique loaded instance for the configured model ID.", flush=True)
                 return
@@ -518,6 +566,8 @@ def unload_lmstudio_for_image(settings):
             if not isinstance(result, dict) or result.get("instance_id") != instance_id:
                 raise ValueError("Unload could not be confirmed.")
         except (OSError, ValueError) as exc:
+            if strict:
+                raise
             print(f"[lmstudio] Unload skipped or failed; continuing image generation: {exc}", flush=True)
 
 
@@ -526,7 +576,7 @@ def ollama_model_name(value):
     return name if ":" in name.rsplit("/", 1)[-1] else name + ":latest"
 
 
-def unload_ollama_for_image(settings):
+def unload_ollama_for_image(settings, strict=False):
     url = urllib.parse.urlsplit(settings["url"])
     base = url._replace(path="/api").geturl()
     credentials = llm_credentials_for(base, settings)
@@ -560,6 +610,8 @@ def unload_ollama_for_image(settings):
                     raise TimeoutError("The model is still listed as loaded.")
                 time.sleep(0.25)
         except (OSError, ValueError) as exc:
+            if strict:
+                raise
             print(f"[ollama] Unload skipped or failed; continuing image generation: {exc}", flush=True)
 
 
@@ -603,6 +655,31 @@ def image_resources(model, mode, width, height, image_batch):
                     image_batch["unload_marker"] = marker
         with log_elapsed("ComfyUI image", f"{model} {mode} {width}x{height}"):
             yield
+
+
+def manual_unload(target):
+    with manual_unload_access():
+        if target == "llm":
+            settings = current_llm_connection()
+            provider = settings.get("unload_provider")
+            handlers = {"ollama": unload_ollama_for_image, "lmstudio": unload_lmstudio_for_image,
+                        "strata": unload_strata_for_image, "strata_elastic": unload_strata_for_image}
+            if provider not in handlers:
+                raise ValueError("LLMのVRAM解放で使用するサーバーを選択してください。")
+            if not settings.get("model"):
+                raise ValueError("LLMのモデルIDを設定してください。")
+            handlers[provider](settings, strict=True)
+            STRATA_ELASTIC_PENDING.discard(settings["url"])
+        else:
+            queue = http_json(comfy_url() + "/queue", timeout=5)
+            if not isinstance(queue, dict) or not all(isinstance(queue.get(k), list) for k in ("queue_running", "queue_pending")):
+                raise ValueError("ComfyUIの実行状態を確認できません。")
+            if queue["queue_running"] or queue["queue_pending"]:
+                raise RequestBusyError("ComfyUIで処理中または待機中のジョブがあります。")
+            http_json(comfy_url() + "/free", {"unload_models": True, "free_memory": True}, timeout=30)
+        with REQUEST_STAGES_LOCK:
+            MODE_IMAGE_BATCHES.clear()
+        return {"ok": True, "message": "LLMをアンロードしました。" if target == "llm" else "ComfyUIにアンロードを要求しました。"}
 
 
 def release_comfy_vram():
@@ -694,7 +771,7 @@ def llm_error_detail(exc):
     return "HTTP 429: " + detail
 
 
-def llm_json(messages, temperature):
+def llm_text(messages, temperature):
     settings = current_llm_connection()
     if not settings["url"] or not settings["model"]:
         raise ValueError("設定 → LLMの接続先で、API URLとモデルIDを設定してください。")
@@ -729,12 +806,22 @@ def llm_json(messages, temperature):
             content = "".join(part["text"] for part in content if isinstance(part, dict) and isinstance(part.get("text"), str))
         if not isinstance(content, str) or not content.strip():
             raise ValueError("本文が空です。")
-        answer = parse_json_answer(content)
-        if not isinstance(answer, dict):
-            raise ValueError("JSONオブジェクトを返す必要があります。")
-        return answer
+        if result['choices'][0].get('finish_reason') == 'length':
+            raise ValueError('出力上限で返答が途切れました。LLMの出力上限を確認してください。')
+        return content
     except (KeyError, IndexError, TypeError, ValueError) as exc:
         raise LLMOutputError(f"LLMの返答を読み取れませんでした（{settings['model']}）。詳細: {exc}") from exc
+
+
+def llm_json(messages, temperature):
+    content = llm_text(messages, temperature)
+    try:
+        answer = parse_json_answer(content)
+        if not isinstance(answer, dict):
+            raise ValueError('JSONオブジェクトを返す必要があります。')
+        return answer
+    except (TypeError, ValueError) as exc:
+        raise LLMOutputError(f"LLMの返答を読み取れませんでした（{current_llm_connection()['model']}）。詳細: {exc}") from exc
 
 
 def list_llm_models(base_url, key_env="", protected_key=""):
@@ -773,7 +860,7 @@ def upload_bytes_to_comfy(data, filename):
         f'--{boundary}\r\nContent-Disposition: form-data; name="type"\r\n\r\ninput\r\n'
         f'--{boundary}\r\nContent-Disposition: form-data; name="overwrite"\r\n\r\ntrue\r\n'
         f'--{boundary}\r\nContent-Disposition: form-data; name="image"; filename="{filename}"\r\n'
-        f'Content-Type: image/png\r\n\r\n'
+        f'Content-Type: {"video/mp4" if filename.lower().endswith(".mp4") else "image/png"}\r\n\r\n'
     ).encode() + data + f'\r\n--{boundary}--\r\n'.encode()
     req = urllib.request.Request(comfy_url() + "/upload/image", data=body,
                                  headers={"Content-Type": f"multipart/form-data; boundary={boundary}"})
@@ -857,6 +944,22 @@ def save_gallery_image(info, metadata=None, image_data=None):
     }
 
 
+def gallery_order_path():
+    return GALLERY_DIR / 'order.json'
+
+
+def save_gallery_order(ids):
+    if not isinstance(ids, list) or any(not isinstance(gid, str) or not re.fullmatch(r'img_[a-f0-9]{32}', gid) for gid in ids):
+        raise ValueError('ギャラリーの並び順が不正です。')
+    GALLERY_DIR.mkdir(parents=True, exist_ok=True)
+    temporary = GALLERY_DIR / ('order-' + uuid.uuid4().hex + '.tmp')
+    try:
+        temporary.write_text(json.dumps(list(dict.fromkeys(ids))), encoding='utf-8')
+        temporary.replace(gallery_order_path())
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
 def load_gallery():
     valid = []
     changed = False
@@ -871,7 +974,14 @@ def load_gallery():
             changed = True
     if changed:
         _write_gallery_index(valid)
-    # oldest -> newest: JS prepends each item, so newest ends up first
+    # The API lists images in reverse display order for callers that prepend them.
+    try:
+        order = json.loads(gallery_order_path().read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        order = []
+    if isinstance(order, list) and all(isinstance(gid, str) for gid in order):
+        ranks = {gid: index + 1 for index, gid in enumerate(reversed(order))}
+        valid.sort(key=lambda entry: ranks.get(entry['id'], len(ranks) + 1))
     return [{
         "url": "/gallery-image?id=" + urllib.parse.quote(str(x["id"])),
         "info": {"gallery_id": str(x["id"])},
@@ -1340,31 +1450,32 @@ button.mutedSmall.galleryCopied:hover{background:#2c705a}
 
 .directSmall{background:#247c68;color:#fff;padding:9px 13px;border-radius:9px;font-weight:700}.directSmall:hover{background:#2c927c}
 </style></head><body><div class="app">
-<header><div class="logo">SceneLab <span style="font-size:11px;color:#7f8b9c;font-weight:700">v1.0</span></div><nav class="tabs"><button class="tab active" id="chatTab">チャット</button><button class="tab" id="editTab">編集</button><button class="tab" id="characterTab">キャラクター</button></nav><div style="margin-left:auto;display:flex;gap:8px"><button type="button" id="completionNotifications" class="mutedSmall" aria-pressed="false">通知：OFF</button><button type="button" id="galleryImportOpen" class="mutedSmall">インポート</button><button type="button" class="newChat" id="newChat">＋ 新規チャット</button></div></header>
+<header><div class="logo">SceneLab <span style="font-size:11px;color:#7f8b9c;font-weight:700">v1.1</span></div><nav class="tabs"><button class="tab active" id="chatTab">チャット</button><button class="tab" id="editTab">編集</button><button class="tab" id="characterTab">キャラクター</button></nav><div style="margin-left:auto;display:flex;gap:8px"><button type="button" id="completionNotifications" class="mutedSmall" aria-pressed="false">通知：OFF</button><button type="button" id="galleryImportOpen" class="mutedSmall">インポート</button><button type="button" class="newChat" id="newChat">＋ 新規チャット</button></div></header>
 <aside id="leftPanel">
   <div id="leftPanelTitle" class="panelTitle">New image</div>
-  <div id="generationModelGroup" class="controlGroup modeGroup"><div class="label">画像生成モデル</div><select id="generationModel" class="select"><option value="qwen21_turbo" selected>Qwen-Image-2.1-Turbo</option><option value="z_image_turbo">Z-Image Turbo</option></select><div class="sub">チャットでの画像生成、探索・ひらめきで使用する画像モデルです。</div></div>
-  <div id="editModelGroup" class="controlGroup modeGroup hidden"><div class="label">画像編集モデル</div><select id="editModel" class="select"><option value="qwen21_turbo" selected>Qwen-Image-2.1-Turbo</option><option value="z_image_turbo">Z-Image Turbo</option></select><div class="sub">編集画面の全体編集・範囲編集で使います。</div></div>
+  <div id="generationModelGroup" class="controlGroup modeGroup"><div class="label">画像生成モデル</div><select id="generationModel" class="select"><option value="qwen21_turbo" selected>Qwen-Image-2.1-Turbo</option><option value="z_image_turbo">Z-Image Turbo</option></select><div class="sub">このモードでの画像生成で使用する画像モデルです。</div></div>
+  <div id="editModelGroup" class="controlGroup modeGroup hidden"><div class="label">画像編集モデル</div><select id="editModel" class="select"><option value="qwen21_turbo" selected>Qwen-Image-2.1-Turbo</option><option value="z_image_turbo">Z-Image Turbo</option></select><div class="sub">このモードでの画像生成で使用する画像モデルです。</div></div>
   <div id="countGroup" class="controlGroup modeGroup"><div class="label">生成枚数</div><div class="stepper"><button type="button" id="countMinus">−</button><input id="count" type="number" min="1" step="1" value="1"><button type="button" id="countPlus">＋</button></div><div class="sub">新規生成する枚数です。複数枚の場合は、同じ最終プロンプトでシードだけを変えて生成します。</div></div>
-  <div id="sizeGroup" class="controlGroup modeGroup"><div class="label">画像サイズ</div><div class="sizeRow"><input id="width" type="number" min="512" max="1536" step="64" value="1024"><span class="x">×</span><input id="height" type="number" min="512" max="1536" step="64" value="1024"></div><div class="presetRow"><button type="button" class="preset" data-w="1024" data-h="1024">1:1</button><button type="button" class="preset" data-w="832" data-h="1216">縦</button><button type="button" class="preset" data-w="1216" data-h="832">横</button></div><div class="sub">新規生成のサイズです。512〜1536px、64px刻みに自動調整します。</div></div>
+  <div id="sizeGroup" class="controlGroup modeGroup"><div class="label">画像サイズ</div><div class="sizeRow"><input id="width" type="number" aria-label="画像の幅" min="512" max="1536" step="64" value="1024"><span class="x">×</span><input id="height" type="number" aria-label="画像の高さ" min="512" max="1536" step="64" value="1024"></div><div class="presetRow"><button type="button" class="preset" data-w="1024" data-h="1024">1:1</button><button type="button" class="preset" data-w="832" data-h="1216">縦</button><button type="button" class="preset" data-w="1216" data-h="832">横</button></div><div class="sub">新規生成のサイズです。512〜1536px、64px刻みに自動調整します。</div></div>
   <div id="strengthGroup" class="controlGroup modeGroup hidden"><div class="label">img2img 変更強度</div><div class="strengthRow"><input id="editStrength" type="range" min="0.10" max="1.00" step="0.05" value="0.70"><input id="editStrengthValue" class="strengthValue" type="number" min="0.10" max="1.00" step="0.05" value="0.70"></div><div id="strengthHint" class="sub">対応モデルのマスクなし全体編集に使います。範囲指定中は強度1固定です。</div></div>
   <div id="characterGroup" class="controlGroup modeGroup"><div class="label">使用キャラクター</div><select id="characterSelect" class="select"><option value="">使用しない</option></select><button type="button" id="manageCharacters" class="mutedSmall" style="width:100%;margin-top:8px">キャラクター管理</button><div class="charSelectHint">Qwen系モデル専用。登録した画像を参照して、キャラクターの外見を新規生成に反映します。</div></div>
   <div id="status" class="status"></div>
 </aside>
 <main id="workspace">
   <section id="chatView" class="view active"><div class="chatScroll"><div id="chat" class="chat"><div class="msg assistant">こんにちは！画像について相談することも、そのまま生成することもできます。</div></div></div><div class="composer"><div class="composerInner"><textarea id="input" placeholder="画像生成：AIがプロンプト作成 ／ 最終プロンプトから画像生成：入力文をそのまま使用"></textarea><div class="composerActions"><button id="consult" class="consult">チャット</button><button id="send" class="send" title="LLMでプロンプトを作成して生成">画像生成</button><button id="directSend" class="send" style="width:112px;background:#247c68" title="入力文をLLMに通さず、そのまま画像モデルへ送信">最終プロンプトから画像生成</button></div></div></div></section>
-  <section id="editView" class="view"><div class="editWrap"><div class="editTop"><div><div class="editTitle">画像編集</div><div class="editorHelp">編集したい内容を入力してください。チャット履歴も引き継ぐため、必要に応じて新規チャットにしてください。</div></div></div><div class="stageWrap"><div id="stage" class="stage"><img id="source" alt="編集対象の画像"><canvas id="paint" style="opacity:0.65"></canvas></div></div><div id="regionHelp" class="editorHelp" hidden></div><div class="editControls"><button id="paintToggle" class="secondary">範囲指定：OFF</button><label class="brush">ブラシ <input id="brush" type="range" min="10" max="140" value="48"></label><button id="undoPaint" class="secondary" disabled>ひと塗り戻す</button><button id="clear" class="secondary">範囲指定をクリア</button></div><div class="editComposer"><textarea id="editInput" placeholder="編集内容を入力。例：背景を明るくして / 選択した部分の色を変えて"></textarea><button id="editSend" class="send">生成</button></div></div></section>
-  <section id="characterView" class="view"><div class="characterPage"><div class="characterHead"><div><div class="editTitle">キャラクター管理</div><div class="editorHelp">登録したキャラクターは新しいチャットでも使えます。参照画像は1人につき最大4枚で、Qwen系モデルの新規生成で使用できます。</div></div><button type="button" id="registerFromSelected" class="primarySmall">選択画像から登録</button></div><div id="characterGrid" class="characterGrid"></div><div id="characterEmpty" class="characterEmpty" style="display:none">まだキャラクターが登録されていません。<br>右側の生成画像メニューから「キャラクターとして登録」を選んでください。</div><div id="characterDetail" class="characterDetail" style="display:none"></div></div></section>
+  <section id="editView" class="view"><div class="editWrap"><div class="editTop"><div><div class="editTitle">画像編集</div><div class="editorHelp">編集したい内容を入力してください。編集専用のチャット履歴を使用します。</div></div></div><div class="stageWrap"><div id="stage" class="stage"><img id="source" alt="編集対象の画像"><canvas id="paint" style="opacity:0.65"></canvas></div></div><div id="regionHelp" class="editorHelp" hidden></div><div class="editControls"><button id="paintToggle" class="secondary">範囲指定：OFF</button><label class="brush">ブラシ <input id="brush" type="range" min="10" max="140" value="48"></label><button id="undoPaint" class="secondary" disabled>ひと塗り戻す</button><button id="clear" class="secondary">範囲指定をクリア</button></div><div class="editComposer"><textarea id="editInput" placeholder="編集内容を入力。例：背景を明るくして / 選択した部分の色を変えて"></textarea><button id="editSend" class="send">生成</button></div></div></section>
+  <section id="characterView" class="view"><div class="characterPage"><div class="characterHead"><div><div class="editTitle">キャラクター管理</div><div class="editorHelp">登録したキャラクターはQwen系モデルの新規生成で参照できます。参照画像は1人につき最大4枚です。</div></div><button type="button" id="registerFromSelected" class="primarySmall">選択画像から登録</button></div><div id="characterGrid" class="characterGrid"></div><div id="characterEmpty" class="characterEmpty" style="display:none">まだキャラクターが登録されていません。<br>生成履歴から画像を選び、「選択画像から登録」を押してください。</div><div id="characterDetail" class="characterDetail" style="display:none"></div></div></section>
 </main>
-<aside id="rightPanel"><div class="galleryHeader"><div class="panelTitle" style="margin:0">Images</div><div class="galleryHeaderActions"><button type="button" id="deleteNonFavorites" class="galleryCleanup">★以外を全削除</button><div id="galleryCount" class="galleryCount">0枚</div></div></div><div id="gallery" class="gallery"></div><div id="emptyGallery" class="emptyGallery">生成した画像がここに並びます。<br>画像をクリックすると、その画像を選択して編集画面へ移動します。</div></aside>
+<aside id="rightPanel"><div class="galleryHeader"><div class="panelTitle" style="margin:0">Images</div><div class="galleryHeaderActions"><button type="button" id="deleteNonFavorites" class="galleryCleanup">★以外を全削除</button><div id="galleryCount" class="galleryCount">0枚</div></div></div><div id="gallery" class="gallery"></div><div id="emptyGallery" class="emptyGallery">生成した画像がここに並びます。<br>画像をクリックすると、大きなプレビューに表示します。編集は「編集へ」から開きます。</div></aside>
 </div>
 <div id="progressDock" class="progressDock" aria-live="polite"><div class="progressTop"><div id="progressTitle" class="progressTitle">処理しています…</div><div id="progressTime" class="progressTime">0.0秒</div></div><div id="progressDetail" class="progressDetail"></div><div class="progressActions"><button type="button" id="progressCancel" class="progressCancel">この1枚の完了後に中止</button></div></div>
 <div id="promptModal" class="modalBackdrop"><div class="modal"><div class="modalTitle">生成情報</div><div class="formField"><label>入力した指示</label><textarea id="savedUserInstruction" readonly style="min-height:80px"></textarea></div><div class="formField"><label>最終プロンプト</label><textarea id="savedFinalPrompt" readonly style="min-height:190px"></textarea></div><div id="savedPromptMeta" class="sub" style="margin-top:8px"></div><div class="modalActions"><button type="button" id="promptCharacter" class="mutedSmall">キャラクターとして登録</button><button type="button" id="reusePrompt" class="mutedSmall">チャットに貼り付け</button><button type="button" id="explorePromptImage" class="mutedSmall">探索に貼り付け</button><button type="button" id="inspirePromptImage" class="mutedSmall">ひらめきに貼り付け</button><button type="button" id="deletePromptImage" class="dangerSmall">削除</button><button type="button" id="closePrompt" class="mutedSmall">閉じる</button></div></div></div>
-<div id="characterModal" class="modalBackdrop"><div class="modal"><div class="modalTitle">キャラクター登録</div><div id="registerImageInfo" class="sub">選択した生成画像を保存します。</div><div class="sub">登録した画像はQwen系モデルの新規生成で参照できます。</div><div class="sub">同じキャラクターの、顔が分かる画像・全身画像・横向きの画像などを登録できます。外見を伝えるための参考画像として使われます。</div><img id="registerImagePreview" alt="登録する画像" style="display:block;max-height:180px;max-width:100%;object-fit:contain;border-radius:9px;margin:10px auto;background:#0e1116"><div class="formField"><label for="characterTarget">保存先</label><select id="characterTarget"><option value="__new__">新しいキャラクターを作成</option></select></div><div class="formField"><label for="characterName">キャラクター名</label><input id="characterName" type="text" maxlength="60" placeholder="例：サンプルキャラクター"></div><div class="formField"><label for="characterNotes">外見・設定メモ（任意）</label><div class="sub" id="characterNotesHint">画像生成用のプロンプト作成に使用されます。</div><textarea id="characterNotes" aria-describedby="characterNotesHint" maxlength="1200" placeholder="例：短い髪、青い上着、丸い眼鏡"></textarea></div><div id="characterModalError" class="status"></div><div class="modalActions"><button type="button" id="cancelCharacter" class="mutedSmall">キャンセル</button><button type="button" id="saveCharacter" class="primarySmall">保存する</button></div></div></div>
+<div id="characterModal" class="modalBackdrop"><div class="modal"><div class="modalTitle">キャラクター登録</div><div id="registerImageInfo" class="sub">選択した生成画像を保存します。</div><div class="sub">登録した画像はQwen系モデルの新規生成で参照できます。</div><div class="sub">同じキャラクターの、顔が分かる画像・全身画像・横向きの画像などを登録できます。外見を伝えるための参考画像として使われます。</div><img id="registerImagePreview" alt="登録する画像" style="display:block;max-height:180px;max-width:100%;object-fit:contain;border-radius:9px;margin:10px auto;background:#0e1116"><div class="formField"><label for="characterTarget">保存先</label><select id="characterTarget"><option value="__new__">新しいキャラクターを作成</option></select></div><div class="formField"><label for="characterName">キャラクター名</label><input id="characterName" type="text" maxlength="60" placeholder="例：サンプルキャラクター"></div><div class="formField"><label for="characterNotes">外見・設定メモ（任意）</label><div class="sub" id="characterNotesHint">画像生成用のプロンプト作成に使用されます。</div><textarea id="characterNotes" aria-describedby="characterNotesHint" maxlength="1200" placeholder="例：短い髪、青い上着、丸い眼鏡"></textarea></div><div id="characterModalError" class="status"></div><div class="modalActions"><button type="button" id="cancelCharacter" class="mutedSmall">キャンセル</button><button type="button" id="saveCharacter" class="primarySmall">登録する</button></div></div></div>
 <script src="/notifications.js"></script>
 <script>
 const chat=document.getElementById('chat'),input=document.getElementById('input'),consult=document.getElementById('consult'),send=document.getElementById('send'),directSend=document.getElementById('directSend'),editInput=document.getElementById('editInput'),editSend=document.getElementById('editSend'),status=document.getElementById('status');
 const progressDock=document.getElementById('progressDock'),progressTitle=document.getElementById('progressTitle'),progressDetail=document.getElementById('progressDetail'),progressTime=document.getElementById('progressTime'),progressCancel=document.getElementById('progressCancel');let progressStarted=0,progressTimer=null,cancelAfterCurrent=false;
+function displayDateTime(value){return typeof value==='string'?value.replace(/(\d{4}-\d{2}-\d{2})T(?=\d{2}:\d{2})/,'$1 '):value??'';}
 async function readApiResponse(response){
  const text=await response.text();
  let data;
@@ -1397,7 +1508,7 @@ async function fetchWithLLMRetryStatus(path,options,showRetry){
 }
 function startProgress(title,detail){progressStarted=performance.now();progressTitle.textContent=title;progressDetail.textContent=detail||'';progressTime.textContent='0.0秒';progressDock.classList.add('open');clearInterval(progressTimer);progressTimer=setInterval(()=>{progressTime.textContent=((performance.now()-progressStarted)/1000).toFixed(1)+'秒'},100)}
 function updateProgress(title,detail){if(title)progressTitle.textContent=title;if(detail!==undefined)progressDetail.textContent=detail}
-function stopProgress(){clearInterval(progressTimer);progressTimer=null;if(progressStarted)progressTime.textContent=((performance.now()-progressStarted)/1000).toFixed(1)+'秒';progressCancel.classList.remove('show');progressCancel.disabled=false;progressCancel.textContent='この1枚の完了後に中止';setTimeout(()=>progressDock.classList.remove('open'),250);progressStarted=0}
+function stopProgress(){clearInterval(progressTimer);progressTimer=null;if(progressStarted)progressTime.textContent=((performance.now()-progressStarted)/1000).toFixed(1)+'秒';progressCancel.classList.remove('show');progressCancel.disabled=false;progressCancel.textContent='この1枚の完了後に中止';setTimeout(()=>{if(progressTimer===null)progressDock.classList.remove('open');},250);progressStarted=0}
 function startModeProgress(label,onCancel){
  const previousCancel=progressCancel.onclick;
  startProgress('処理を開始しています…',label);
@@ -1417,10 +1528,12 @@ const chatTab=document.getElementById('chatTab'),editTab=document.getElementById
 const gallery=document.getElementById('gallery'),galleryCount=document.getElementById('galleryCount'),emptyGallery=document.getElementById('emptyGallery');
 const source=document.getElementById('source'),canvas=document.getElementById('paint'),ctx=canvas.getContext('2d'),toggle=document.getElementById('paintToggle'),brush=document.getElementById('brush');
 let editRectangle=null,editSelectionKind='brush';
-const history=[];let painting=false,paintEnabled=false,hasMask=false,lastPoint=null,currentSourceInfo=null,currentSelectedThumb=null,totalImages=0,characters=[],selectedCharacterId=readPreference('character_id')||'';let registeringSource=null;let galleryItems=new Map();
+const chatHistory=[],editHistory=[];let painting=false,paintEnabled=false,hasMask=false,lastPoint=null,currentSourceInfo=null,currentSelectedThumb=null,totalImages=0,characters=[],selectedCharacterId=readPreference('character_id')||'';let registeringSource=null;let galleryItems=new Map();
 
 function showView(name){
- const edit=name==='edit',chars=name==='characters',explore=name==='explore',inspire=name==='inspire',settings=name==='settings',chatMode=!edit&&!chars&&!explore&&!inspire&&!settings;
+ const edit=name==='edit',chars=name==='characters',explore=name==='explore',inspire=name==='inspire',settings=name==='settings',videoMode=name==='video',chatMode=!edit&&!chars&&!explore&&!inspire&&!settings&&!videoMode;
+ document.querySelector('.app').classList.toggle('videoWorkspace',videoMode);
+ document.getElementById('videoView').classList.toggle('active',videoMode);document.getElementById('videoTab').classList.toggle('active',videoMode);
  window.currentAppView=name;
  document.querySelector('.app').classList.toggle('settingsWorkspace',settings);
  document.getElementById('settingsView').classList.toggle('active',settings);document.getElementById('settingsTab').classList.toggle('active',settings);
@@ -1438,13 +1551,15 @@ function showView(name){
 document.getElementById('inspireTab').onclick=()=>showView('inspire');
 document.getElementById('exploreTab').onclick=()=>showView('explore');
 chatTab.onclick=()=>showView('chat');editTab.onclick=()=>showView('edit');characterTab.onclick=()=>showView('characters');document.getElementById('manageCharacters').onclick=()=>showView('characters');
-document.getElementById('newChat').onclick=()=>{
-  history.length=0;
-  chat.innerHTML='';
-  showView('chat');
-  status.textContent='新しいチャットを開始しました。右の画像一覧と入力中の文章はそのまま残しています。';
-  input.focus();
-};
+function resetConversation(fromEdit=false){
+ if(send.disabled||editSend.disabled||window.videoBusy||window.explorationBusy||window.inspirationBusy||window.galleryImportBusy){status.textContent='処理が終わってから新規チャットを開始してください。';return;}
+ (fromEdit?editHistory:chatHistory).length=0;
+ document.getElementById(fromEdit?'editChat':'chat').replaceChildren();
+ showView(fromEdit?'edit':'chat');status.textContent=(fromEdit?'編集':'会話・画像生成')+'の新規チャットを開始しました。';
+ (fromEdit?editInput:input).focus();
+}
+document.getElementById('newChat').onclick=()=>resetConversation(false);
+
 function getCount(){let raw=String(countInput.value||'1').trim();let n=Number(raw);if(!Number.isFinite(n)||n<1)n=1;n=Math.floor(n);countInput.value=String(n);return n}
 function readPreference(key){try{return localStorage.getItem('flashnext_'+key)}catch(_e){return null}}
 function storePreference(key,value){try{localStorage.setItem('flashnext_'+key,String(value))}catch(_e){}}
@@ -1462,12 +1577,12 @@ document.querySelectorAll('.preset').forEach(b=>b.onclick=()=>{widthInput.value=
 function clampStrength(v){let n=Number(v);if(!Number.isFinite(n))n=.70;n=Math.max(.10,Math.min(1,n));return Math.round(n*20)/20}function syncStrength(v){const n=clampStrength(v);editStrength.value=n.toFixed(2);editStrengthValue.value=n.toFixed(2);return n}syncStrength(readPreference('edit_strength')??editStrength.value);
 editStrength.oninput=()=>{editStrengthValue.value=Number(editStrength.value).toFixed(2);storePreference('edit_strength',editStrength.value)};
 editStrengthValue.onchange=()=>storePreference('edit_strength',syncStrength(editStrengthValue.value));
-function add(role,text,badge){const d=document.createElement('div');d.className='msg '+role;if(badge){const b=document.createElement('div');b.className='badge';b.textContent=badge;d.appendChild(b);d.appendChild(document.createElement('br'))}d.appendChild(document.createTextNode(text||''));chat.appendChild(d);document.querySelector('.chatScroll').scrollTop=document.querySelector('.chatScroll').scrollHeight;return d}
+function add(role,text,badge,channel='chat'){const d=document.createElement('div');d.className='msg '+role;if(badge){const b=document.createElement('div');b.className='badge';b.textContent=badge;d.appendChild(b);d.appendChild(document.createElement('br'))}d.appendChild(document.createTextNode(text||''));document.getElementById(channel==='edit'?'editChat':'chat').appendChild(d);document.querySelector('.chatScroll').scrollTop=document.querySelector('.chatScroll').scrollHeight;return d}
 let paintUndo=null;
 function resetPaint(){ctx.clearRect(0,0,canvas.width,canvas.height);editRectangle=null;hasMask=false;syncEditStrengthControls();paintUndo=null;painting=false;lastPoint=null;document.getElementById('undoPaint').disabled=true}
 document.getElementById('undoPaint').onclick=()=>{if(!paintUndo||painting)return;ctx.putImageData(paintUndo.image,0,0);hasMask=paintUndo.hasMask;editRectangle=paintUndo.rectangle||null;syncEditStrengthControls();paintUndo=null;document.getElementById('undoPaint').disabled=true;};
 function showEditor(url,autoEnable=false){source.onload=()=>{canvas.width=source.naturalWidth;canvas.height=source.naturalHeight;resetPaint()};source.src=url;paintEnabled=autoEnable;toggle.classList.toggle('active',paintEnabled);toggle.textContent='範囲指定：'+(paintEnabled?'ON':'OFF');canvas.style.pointerEvents=paintEnabled?'auto':'none'}
-function selectAsSource(info,url,thumb,openEdit=true){currentSourceInfo=info;showEditor(url,false);if(currentSelectedThumb)currentSelectedThumb.classList.remove('selected');currentSelectedThumb=thumb||null;if(currentSelectedThumb)currentSelectedThumb.classList.add('selected');if(openEdit)showView('edit')}
+function selectAsSource(info,url,thumb,openEdit=true){currentSourceInfo=info;showEditor(url,false);if(currentSelectedThumb)currentSelectedThumb.classList.remove('selected');currentSelectedThumb=thumb||null;if(currentSelectedThumb)currentSelectedThumb.classList.add('selected');if(openEdit)showView('edit');window.dispatchEvent(new Event('studio-image-selection'));}
 function pasteFinalPromptIntoChat(prompt){
  if(!prompt)return;input.value=prompt;showView('chat');input.focus();
  status.textContent='最終プロンプトを貼り付けました。「最終プロンプトから画像生成」でそのまま生成できます。';
@@ -1495,7 +1610,8 @@ function createImageOptionsMenu(copy,prompt){
   const title=document.createElement('div');title.className='modalTitle';title.textContent='最終プロンプト';
   const text=document.createElement('textarea');text.className='imagePromptText';text.value=prompt;text.readOnly=true;text.setAttribute('aria-label','最終プロンプト');
   const close=document.createElement('button');close.type='button';close.className='mutedSmall';close.textContent='閉じる';close.onclick=()=>backdrop.remove();
-  dialog.append(title,text,close);backdrop.append(dialog);backdrop.onclick=e=>{if(e.target===backdrop)backdrop.remove();};backdrop.onkeydown=e=>{if(e.key==='Escape')backdrop.remove();};
+  const header=document.createElement('div');header.className='imagePromptHeader';const copyPrompt=document.createElement('button');copyPrompt.type='button';copyPrompt.className='mutedSmall imagePromptCopy';copyPrompt.title='プロンプトをコピー';copyPrompt.setAttribute('aria-label','プロンプトをコピー');copyPrompt.innerHTML='<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 8h12v13H8z M16 8V3H3v13h5"/></svg>';const report=document.createElement('div');report.className='sub';report.setAttribute('role','status');copyPrompt.onclick=async()=>{try{await navigator.clipboard.writeText(prompt);report.textContent='コピーしました。';}catch(e){report.textContent='コピーできませんでした。本文を選択してコピーしてください。';}};header.append(title,copyPrompt);
+  dialog.append(header,text,report,close);backdrop.append(dialog);backdrop.onclick=e=>{if(e.target===backdrop)backdrop.remove();};backdrop.onkeydown=e=>{if(e.key==='Escape')backdrop.remove();};
   document.body.append(backdrop);text.focus();
  });
  menu.append(more,items);return menu;
@@ -1507,7 +1623,50 @@ function updateGalleryCopyButton(button,galleryId){
  button.textContent=copied?'✓ コピー済み':'ギャラリーにコピー';
 }
 function refreshGalleryCopyButtons(){document.querySelectorAll('[data-copy-gallery-id]').forEach(button=>updateGalleryCopyButton(button));}
-function addImages(items){if(!items||!items.length)return;emptyGallery.style.display='none';items.forEach((item,idx)=>{totalImages++;const gid=item.info&&item.info.gallery_id;if(gid)galleryItems.set(gid,item);const t=document.createElement('div');t.className='thumb';t.dataset.galleryId=gid||'';const im=document.createElement('img');im.src=item.url;im.alt=`生成画像${totalImages}`;const no=document.createElement('div');no.className='thumbNo';no.textContent='#'+totalImages;const fav=document.createElement('button');fav.type='button';fav.className='favoriteBadge'+(item.favorite?' on':'');fav.textContent=item.favorite?'★':'☆';fav.title=item.favorite?'お気に入り解除':'お気に入り登録';fav.onclick=async e=>{e.stopPropagation();await setFavorite(item,!item.favorite,fav)};const menu=document.createElement('button');menu.type='button';menu.className='thumbMenu';menu.textContent='⋮';menu.title='生成情報を見る';menu.onclick=e=>{e.stopPropagation();openPromptModal(item)};t.append(im,no,fav,menu);t.onclick=()=>{selectAsSource(item.info,item.url,t,true);status.textContent='編集対象を選択しました。'};gallery.prepend(t);if(idx===0)selectAsSource(item.info,item.url,t,false)});galleryCount.textContent=totalImages+'枚';refreshGalleryCopyButtons()}
+function addImages(items){if(!items||!items.length)return;emptyGallery.style.display='none';items.forEach((item,idx)=>{totalImages++;const gid=item.info&&item.info.gallery_id;if(gid)galleryItems.set(gid,item);const t=document.createElement('div');t.className='thumb';t.dataset.galleryId=gid||'';t.draggable=!!gid;const im=document.createElement('img');im.src=item.url;im.draggable=false;im.alt=`生成画像${totalImages}`;const no=document.createElement('div');no.className='thumbNo';no.textContent='#'+totalImages;const fav=document.createElement('button');fav.type='button';fav.className='favoriteBadge'+(item.favorite?' on':'');fav.textContent=item.favorite?'★':'☆';fav.title=item.favorite?'お気に入り解除':'お気に入り登録';fav.onclick=async e=>{e.stopPropagation();await setFavorite(item,!item.favorite,fav)};const menu=document.createElement('button');menu.type='button';menu.className='thumbMenu';menu.textContent='⋮';menu.title='生成情報を見る';menu.onclick=e=>{e.stopPropagation();openPromptModal(item)};t.append(im,no,fav,menu);t.onclick=()=>{selectAsSource(item.info,item.url,t,false);status.textContent='画像を選択しました。'};gallery.prepend(t);if(idx===0)selectAsSource(item.info,item.url,t,false)});galleryCount.textContent=totalImages+'枚';refreshGalleryCopyButtons()}
+function galleryThumbnails(){return [...gallery.querySelectorAll('.thumb[data-gallery-id]:not([data-gallery-id=""])')];}
+let galleryOrderWrite=Promise.resolve();
+function persistGalleryOrder(){
+ const ids=galleryThumbnails().map(thumb=>thumb.dataset.galleryId);
+ const write=galleryOrderWrite.then(async()=>{
+  const response=await fetch('/api/gallery/order',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({ids})});
+  if(!response.ok)throw Error('ギャラリーの順番を保存できませんでした。');
+ });
+ galleryOrderWrite=write.catch(()=>{});
+ return write;
+}
+let draggedGalleryThumb=null, galleryDropTarget=null;
+function clearGalleryDropTarget(){
+ galleryDropTarget?.classList.remove('galleryDropBefore','galleryDropAfter');galleryDropTarget=null;
+}
+gallery.addEventListener('dragstart',event=>{
+ const thumb=event.target.closest('.thumb[draggable=true]');
+ if(!thumb||event.target.closest('button')){event.preventDefault();return;}
+ draggedGalleryThumb=thumb;event.dataTransfer.effectAllowed='move';
+ event.dataTransfer.setData('text/plain',thumb.dataset.galleryId);
+});
+gallery.addEventListener('dragover',event=>{
+ if(!draggedGalleryThumb)return;
+ const target=event.target.closest('.thumb[draggable=true]');
+ clearGalleryDropTarget();
+ if(!target||target===draggedGalleryThumb)return;
+ event.preventDefault();event.dataTransfer.dropEffect='move';
+ const bounds=target.getBoundingClientRect();
+ target.classList.add(event.clientX<bounds.left+bounds.width/2?'galleryDropBefore':'galleryDropAfter');
+ galleryDropTarget=target;
+});
+gallery.addEventListener('dragleave',event=>{if(!gallery.contains(event.relatedTarget))clearGalleryDropTarget();});
+gallery.addEventListener('drop',async event=>{
+ const target=galleryDropTarget;
+ if(!draggedGalleryThumb||!target||event.target.closest('.thumb')!==target)return;
+ event.preventDefault();
+ const before=target.classList.contains('galleryDropBefore');
+ target[before?'before':'after'](draggedGalleryThumb);
+ clearGalleryDropTarget();
+ try{await persistGalleryOrder();status.textContent='ギャラリーの順番を保存しました。';}
+ catch{status.textContent='ギャラリーの順番を保存できませんでした。';}
+});
+gallery.addEventListener('dragend',()=>{draggedGalleryThumb=null;clearGalleryDropTarget();});
 async function restoreGallery(){try{const r=await fetch('/api/gallery');const d=await readApiResponse(r);if(!r.ok)throw new Error(d.error||'画像一覧を取得できません');if(d.images&&d.images.length)addImages(d.images);}catch(e){status.textContent='画像一覧の復元に失敗しました：'+e.message}}
 toggle.onclick=()=>{paintEnabled=!paintEnabled;if(!paintEnabled){resetPaint();painting=false;lastPoint=null;}toggle.classList.toggle('active',paintEnabled);toggle.textContent='範囲指定：'+(paintEnabled?'ON':'OFF');canvas.style.pointerEvents=paintEnabled?'auto':'none'};document.getElementById('clear').onclick=resetPaint;canvas.style.pointerEvents='none';
 function pt(e){const r=canvas.getBoundingClientRect();return{x:(e.clientX-r.left)*canvas.width/r.width,y:(e.clientY-r.top)*canvas.height/r.height}}
@@ -1567,7 +1726,7 @@ function modelLabel(id){
  return id ? '未登録のモデル（'+id+'）' : 'モデル不明';
 }
 function modeLabel(v){return ({new:'新規生成',full:'全体編集',inpaint:'部分編集',import:'インポート'})[v]||v||'-'}
-function openPromptModal(item){promptModalItem=item;const m=item.metadata||{};document.getElementById('savedUserInstruction').value=m.user_instruction||'（この画像には保存された指示がありません）';document.getElementById('savedFinalPrompt').value=m.final_prompt||'（この画像には保存された最終プロンプトがありません）';let bits=[];if(m.original_filename)bits.push('ファイル: '+m.original_filename);if(m.model)bits.push('モデル: '+modelLabel(m.model));if(m.mode)bits.push('種類: '+modeLabel(m.mode));if(m.width&&m.height)bits.push('サイズ: '+m.width+' × '+m.height);if(m.character)bits.push('キャラクター: '+m.character);if(m.created_at)bits.push('生成: '+m.created_at);document.getElementById('savedPromptMeta').textContent=bits.join(' / ')||'旧ギャラリー画像のため生成情報はありません。';document.getElementById('reusePrompt').disabled=!m.final_prompt;document.getElementById('explorePromptImage').disabled=!m.final_prompt;document.getElementById('inspirePromptImage').disabled=!m.final_prompt;document.getElementById('promptModal').classList.add('open')}
+function openPromptModal(item){promptModalItem=item;const m=item.metadata||{};document.getElementById('savedUserInstruction').value=m.user_instruction||'（この画像には保存された指示がありません）';document.getElementById('savedFinalPrompt').value=m.final_prompt||'（この画像には保存された最終プロンプトがありません）';let bits=[];if(m.original_filename)bits.push('ファイル: '+m.original_filename);if(m.model)bits.push('モデル: '+modelLabel(m.model));if(m.mode)bits.push('種類: '+modeLabel(m.mode));if(m.width&&m.height)bits.push('サイズ: '+m.width+' × '+m.height);if(m.character)bits.push('キャラクター: '+m.character);if(m.created_at)bits.push('生成: '+displayDateTime(m.created_at));document.getElementById('savedPromptMeta').textContent=bits.join(' / ')||'旧ギャラリー画像のため生成情報はありません。';document.getElementById('reusePrompt').disabled=!m.final_prompt;document.getElementById('explorePromptImage').disabled=!m.final_prompt;document.getElementById('inspirePromptImage').disabled=!m.final_prompt;document.getElementById('promptModal').classList.add('open')}
 function closePromptModal(){document.getElementById('promptModal').classList.remove('open');promptModalItem=null}
 document.getElementById('closePrompt').onclick=closePromptModal;document.getElementById('promptModal').onclick=e=>{if(e.target===document.getElementById('promptModal'))closePromptModal()};
 document.getElementById('reusePrompt').onclick=()=>{const prompt=promptModalItem?.metadata?.final_prompt;if(!prompt)return;closePromptModal();pasteFinalPromptIntoChat(prompt);};
@@ -1600,7 +1759,7 @@ function syncModelControls(){
  syncEditStrengthControls();toggle.disabled=false;brush.disabled=boxes;brush.closest('label').style.display=boxes?'none':'';
  document.getElementById('undoPaint').textContent=boxes?'矩形を戻す':'ひと塗り戻す';
  const help=document.getElementById('regionHelp');help.hidden=!boxes;
- help.textContent='範囲指定をONにしてドラッグすると矩形を1つ指定できます。描き直すと置き換わります。指定しなければ文章だけで編集します。';
+ help.textContent='範囲指定をONにしてドラッグすると矩形を1つ指定できます。';
  localStorage.setItem('flashnext_generation_model',generationModel.value);localStorage.setItem('flashnext_edit_model',editModel.value);
 }
 
@@ -1609,20 +1768,22 @@ function openCharacterModal(info,url){registeringSource=info;characterModalError
 characterTarget.onchange=()=>{const existing=characters.find(c=>c.id===characterTarget.value);if(existing){characterName.value=existing.name;characterName.disabled=true;characterNotes.value=existing.notes||'';}else{characterName.disabled=false;characterName.value='';characterNotes.value='';}};
 function closeCharacterModal(){characterModal.classList.remove('open');registeringSource=null}
 document.getElementById('cancelCharacter').onclick=closeCharacterModal;characterModal.onclick=e=>{if(e.target===characterModal)closeCharacterModal()};
-document.getElementById('saveCharacter').onclick=async()=>{if(!registeringSource)return;const target=characterTarget.value;const name=characterName.value.trim();if(target==='__new__'&&!name){characterModalError.textContent='キャラクター名を入力してください。';return}const btn=document.getElementById('saveCharacter');btn.disabled=true;btn.textContent='保存中…';characterModalError.textContent='';try{const r=await fetch('/api/characters',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({target_id:target,name,notes:characterNotes.value,source_image:registeringSource})});const d=await readApiResponse(r);if(!r.ok)throw new Error(d.error||'保存できませんでした');characters=d.characters||[];selectedCharacterId=d.character.id;renderCharacterSelect();renderCharacterManager();closeCharacterModal();showView('characters');status.textContent='キャラクター「'+d.character.name+'」に画像を保存しました。';}catch(e){characterModalError.textContent=e.message;}finally{btn.disabled=false;btn.textContent='保存する'}};
-document.getElementById('registerFromSelected').onclick=()=>{if(!currentSourceInfo){status.textContent='先に右側の画像をクリックして編集対象にしてください。';return}openCharacterModal(currentSourceInfo,source.src)};
+document.getElementById('saveCharacter').onclick=async()=>{if(!registeringSource)return;const target=characterTarget.value;const name=characterName.value.trim();if(target==='__new__'&&!name){characterModalError.textContent='キャラクター名を入力してください。';return}const btn=document.getElementById('saveCharacter');btn.disabled=true;btn.textContent='登録中…';characterModalError.textContent='';try{const r=await fetch('/api/characters',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({target_id:target,name,notes:characterNotes.value,source_image:registeringSource})});const d=await readApiResponse(r);if(!r.ok)throw new Error(d.error||'保存できませんでした');characters=d.characters||[];selectedCharacterId=d.character.id;renderCharacterSelect();renderCharacterManager();closeCharacterModal();showView('characters');status.textContent='キャラクター「'+d.character.name+'」に画像を保存しました。';}catch(e){characterModalError.textContent=e.message;}finally{btn.disabled=false;btn.textContent='登録する'}};
+document.getElementById('registerFromSelected').onclick=()=>{if(!currentSourceInfo){status.textContent='先に生成履歴の画像をクリックして編集対象にしてください。';return}openCharacterModal(currentSourceInfo,source.src)};
 async function submit(fromEdit=false,chatAction='generate'){
+ const history=fromEdit?editHistory:chatHistory;
+ const append=(role,text,badge)=>add(role,text,badge,fromEdit?'edit':'chat');
  try{await window.flushParameterSaves?.();}catch(e){status.textContent=e.message;return;}
- if(window.explorationBusy||window.inspirationBusy||window.galleryImportBusy){status.textContent='実行中の処理が終わってから実行してください。';return;}
+ if(send.disabled||window.explorationBusy||window.inspirationBusy||window.galleryImportBusy||window.videoBusy){status.textContent='実行中の処理が終わってから実行してください。';return;}
  const direct=!fromEdit&&chatAction==='direct';
  const box=fromEdit?editInput:input;
  const text=box.value.trim();
  if(!text)return;
- if(fromEdit&&!currentSourceInfo){status.textContent='先に右の画像をクリックして編集対象を選んでください。';return}
+ if(fromEdit&&!currentSourceInfo){status.textContent='先に生成履歴の画像をクリックして編集対象を選んでください。';return}
  const count=fromEdit||chatAction==='consult'?1:getCount(),width=snapDim(widthInput),height=snapDim(heightInput);
  if(!fromEdit)saveImageSize();
  box.value='';
- add('user',text+(count>1?`\n（生成枚数: ${count}）`:''));
+ append('user',text+(count>1?`\n（生成枚数: ${count}）`:''));
  const userEntry={role:'user',content:text};
  history.push(userEntry);
  send.disabled=true;directSend.disabled=true;consult.disabled=true;editSend.disabled=true;
@@ -1653,7 +1814,7 @@ async function submit(fromEdit=false,chatAction='generate'){
  function showReplyEarly(reply,mode){
   if(replyShown)return;replyShown=true;
   const labels={consult:'会話',new:'新規生成',full:'全体編集',inpaint:'部分編集'};
-  add('assistant',reply||'',labels[mode]||mode);
+  append('assistant',reply||'',labels[mode]||mode);
   assistantReplyEntry={role:'assistant',content:reply||''};history.push(assistantReplyEntry);
  }
  const stagePoll=setInterval(async()=>{
@@ -1713,12 +1874,12 @@ async function submit(fromEdit=false,chatAction='generate'){
     }
   }
   if((data.images&&data.images.length)||count>1){
-    if(cancelAfterCurrent){status.textContent='';updateProgress('生成を中止しました','完成済み画像はそのまま残しています。');}else{status.textContent=fromEdit?(data.mode==='inpaint'?(usesEditRectangle()?'矩形で指定した位置を編集しました。':Boolean(window.imageModelSupportsStrength?.(editModel.value))?'マスク編集しました。':'輪郭線の目印を使って編集しました。'):usesEditRectangle()?'指示に沿って編集しました。':'全体編集しました。'):'新規画像を生成しました。右の画像をクリックすると編集できます。';}
+    if(cancelAfterCurrent){status.textContent='';updateProgress('生成を中止しました','完成済み画像はそのまま残しています。');}else{status.textContent=fromEdit?(data.mode==='inpaint'?(usesEditRectangle()?'矩形で指定した位置を編集しました。':Boolean(window.imageModelSupportsStrength?.(editModel.value))?'マスク編集しました。':'輪郭線の目印を使って編集しました。'):usesEditRectangle()?'指示に沿って編集しました。':'全体編集しました。'):'新規画像を生成しました。生成履歴から画像を選択できます。編集は「編集へ」から開きます。';}
   }else if(data.mode==='consult'){status.textContent='会話のみです。画像は生成していません。内容が固まったら「画像生成」を押してください。';}
   else status.textContent='';
   if(generatedCount)completionMessage=(cancelAfterCurrent&&generatedCount<count?'画像生成を中止しました':'画像生成が完了しました')+'（'+generatedCount+'枚）';
  }catch(err){
-   add('assistant','エラー：'+err.message);status.textContent='';
+   append('assistant','エラー：'+err.message);status.textContent='';
  }finally{
    running=false;
    progressCancel.onclick=previousCancel;
@@ -1745,7 +1906,7 @@ editInput.addEventListener('keydown',e=>{if(e.key==='Enter'&&(e.ctrlKey||e.metaK
 </script></body></html>"""
 
 
-HTML = gallery_import.install_html(inspiration.install_html(exploration.install_html(HTML)))
+HTML = video.install_html(gallery_import.install_html(inspiration.install_html(exploration.install_html(HTML))))
 HTML = HTML.replace('</nav>', '<button class="tab" id="settingsTab">設定</button></nav>', 1)
 HTML = HTML.replace('</main>', '<section id="settingsView" class="view"></section></main>', 1)
 HTML = HTML.replace('</style>', '.app.settingsWorkspace{grid-template-columns:minmax(0,1fr)}\n.app.settingsWorkspace #leftPanel,.app.settingsWorkspace #rightPanel{display:none}\n.app.settingsWorkspace #workspace{grid-column:1/-1}\n#settingsView{overflow:auto;min-height:0}\n.modelSettingsPage{padding:24px;width:100%;box-sizing:border-box;margin:0}.modelSettingsPage>h2{margin:0;font-size:18px;font-weight:800}.modelSettingsPage>p{margin:8px 0 12px;line-height:1.6}\n.modelSettingsGrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,330px),1fr));gap:20px;margin-top:24px}\n.modelSettingsCard .danger{background:#8f2630;color:#fff;border:1px solid #d65763}.modelSettingsCard .danger:hover{background:#ac303c}.modelSettingsCard{min-width:0;padding:22px;background:#171b22;border:1px solid #343d4b;border-radius:12px}\n.modelSettingField{display:grid;gap:6px;margin:12px 0;font-size:13px;min-width:0}\n.modelSettingField input,.modelSettingField textarea{box-sizing:border-box;width:100%;min-width:0;padding:8px;background:#10151e;color:#e5eaf3;border:1px solid #45536b;border-radius:6px}\n.modelSettingsCard button,#modelParameters button{margin:6px 6px 0 0}\n#modelParameters[hidden]{display:none}\n@media(max-width:700px){.modelSettingsPage{padding:16px}.app header{overflow-x:auto}.app.settingsWorkspace #workspace{height:auto;min-height:72vh}}\n' + '</style>', 1)
@@ -1756,6 +1917,8 @@ for _menu, _capability in (("generationModel", "generate"), ("editModel", "edit"
     HTML = re.sub(r'(<select id="' + _menu + r'"[^>]*>).*?(</select>)', lambda match: match[1] + _options + match[2], HTML, count=1)
 HTML = HTML.replace('</head>', '<script src="/region_outline.js"></script></head>')
 HTML = HTML.replace('</body>', '<script src="/model_settings.js"></script><script src="/gallery_select_delete.js"></script></body>')
+HTML = HTML.replace('</head>', '<link rel="stylesheet" href="/studio.css"></head>')
+HTML = HTML.replace('</body>', '<script src="/studio.js"></script></body>')
 
 
 
@@ -1786,7 +1949,10 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
     def note_disconnect(self):
-        if not getattr(self, "client_disconnected", False):
+        path = urllib.parse.urlsplit(getattr(self, "path", "")).path
+        media_request = getattr(self, "command", "") == "GET" and path in (
+            "/video-file", "/video-source", "/video-project-clip", "/video-project-image", "/video-project-export-file")
+        if not media_request and not getattr(self, "client_disconnected", False):
             print("[http] ブラウザーとの接続が切れたため応答を終了しました。保存済みデータは保持します。", flush=True)
         self.client_disconnected = True
         self.close_connection = True
@@ -1869,6 +2035,64 @@ class Handler(BaseHTTPRequestHandler):
 
     @request_boundary
     def do_GET(self):
+        video_path = urllib.parse.urlsplit(self.path)
+        if video_path.path in ("/video.js", "/video.css", "/video_projects.js", "/video_references.js", "/studio.js", "/studio.css"):
+            name = video_path.path[1:]
+            mime = "application/javascript" if name.endswith('.js') else "text/css"
+            return self.send_bytes(200, (HERE / name).read_bytes(), mime + "; charset=utf-8")
+        if video_path.path in ("/api/video-project-export", "/video-project-export-file"):
+            query = urllib.parse.parse_qs(video_path.query)
+            pid, eid = query.get('id', [''])[0], query.get('export_id', [''])[0]
+            if video_path.path == "/video-project-export-file":
+                return video_export.download(self, pid, eid)
+            result = video_export.state(pid, eid)
+            return self.send_bytes(200, json.dumps(result, ensure_ascii=False).encode(), "application/json; charset=utf-8")
+        if video_path.path in ("/api/video-projects", "/api/video-project", "/video-project-image"):
+            try:
+                query = urllib.parse.parse_qs(video_path.query)
+                pid = query.get('id', [''])[0]
+                if video_path.path == "/video-project-image":
+                    path = video_projects.image_path(pid, query.get('asset', ['base'])[0])
+                    return self.send_bytes(200, path.read_bytes(), "image/png")
+                result = {"projects": video_projects.listing()} if video_path.path == "/api/video-projects" else {"project": video_projects.get(pid)}
+                return self.send_bytes(200, json.dumps(result, ensure_ascii=False).encode(), "application/json; charset=utf-8")
+            except Exception as exc:
+                return self.send_exception(exc)
+        if video_path.path == "/video-project-clip":
+            import video_media
+            query = urllib.parse.parse_qs(video_path.query)
+            try:
+                path = video_media.asset_path(query.get('id', [''])[0], query.get('asset', [''])[0])
+                return video.serve_path(self, path.with_suffix('.png') if query.get('thumbnail') == ['1'] else path, 'image/png' if query.get('thumbnail') == ['1'] else 'video/mp4')
+            except (ValueError, OSError) as exc:
+                return self.send_bytes(400, str(exc).encode(), "text/plain; charset=utf-8")
+        if video_path.path in ("/api/videos", "/api/video/status", "/api/video/job", "/video-file", "/video-source"):
+            try:
+                query = urllib.parse.parse_qs(video_path.query)
+                if video_path.path in ("/video-file", "/video-source"):
+                    if video_path.path == "/video-source" and query.get('end') == ['1']:
+                        return video.serve_path(self, video.path_for(query.get('id', [''])[0], '.last.png'), 'image/png')
+                    if video_path.path == "/video-source" and query.get('first') == ['1']:
+                        import video_media
+                        vid = query.get('id', [''])[0]
+                        try:
+                            frame = video_media.first_frame_path(vid)
+                        except (OSError, ValueError, TimeoutError, subprocess.TimeoutExpired):
+                            frame = video.path_for(vid, '.png')
+                        return video.serve_path(self, frame, 'image/png')
+                    if video_path.path == "/video-source" and query.get('last') == ['1']:
+                        import video_media
+                        return video.serve_path(self, video_media.last_frame_path(query.get('id', [''])[0]), 'image/png')
+                    return video.serve_file(self, query.get('id', [''])[0], video_path.path == "/video-source", query.get('reference', [None])[0] if video_path.path == "/video-source" else None)
+                if video_path.path == "/api/videos":
+                    result = {"videos": video.listing(), "active": video.active()}
+                elif video_path.path == "/api/video/status":
+                    result = video.status(globals(), query.get('mode', ['i2v'])[0], query.get('variant', [None])[0])
+                else:
+                    result = video.job(query.get('id', [''])[0])
+                return self.send_bytes(200, json.dumps(result, ensure_ascii=False).encode(), "application/json; charset=utf-8")
+            except Exception as exc:
+                return self.send_exception(exc)
         if self.path == "/api/llm/connection":
             return self.send_bytes(200, json.dumps(public_llm_connection(LLM_CONNECTION)).encode(), "application/json; charset=utf-8")
         if self.path == "/api/comfy/connection":
@@ -1941,8 +2165,17 @@ class Handler(BaseHTTPRequestHandler):
 
     @request_boundary
     def do_POST(self):
+        try:
+            if self.path in ("/api/llm/unload", "/api/comfy/unload"):
+                return self.handle_post()
+            with resource_request():
+                return self.handle_post()
+        except RequestBusyError as exc:
+            return self.send_bytes(409, json.dumps({"error": str(exc)}, ensure_ascii=False).encode(), "application/json; charset=utf-8")
+
+    def handle_post(self):
         global LAST_IMAGE
-        if self.path not in ("/api/request-cancel", "/api/llm/connection", "/api/llm/models", "/api/comfy/connection", "/api/model-settings", "/chat", "/api/characters", "/api/characters/remove-image", "/api/characters/delete", "/api/gallery/favorite", "/api/gallery/delete", "/api/gallery/delete-nonfavorites", "/api/generate-from-prompt", "/api/comfy/free", "/api/explore/plan", "/api/explore/generate", "/api/explore/rate", "/api/explore/stop", "/api/explore/delete", "/api/explore/copy-gallery", "/api/explore/reset-scores", "/api/inspire/create", "/api/inspire/groups", "/api/inspire/expand", "/api/inspire/start", "/api/inspire/prepare", "/api/inspire/next", "/api/inspire/stop", "/api/inspire/adopt", "/api/inspire/copy-gallery", "/api/inspire/delete", "/api/gallery/import"):
+        if self.path not in ("/api/video/prompt/input", "/api/video/prompt/create", "/api/video/prompt", "/api/llm/unload", "/api/comfy/unload", "/api/video-projects/export", "/api/video-projects/create", "/api/video-projects/change", "/api/video/generate", "/api/request-cancel", "/api/llm/connection", "/api/llm/models", "/api/comfy/connection", "/api/model-settings", "/chat", "/api/characters", "/api/characters/remove-image", "/api/characters/delete", "/api/gallery/favorite", "/api/gallery/order", "/api/gallery/delete", "/api/gallery/delete-nonfavorites", "/api/generate-from-prompt", "/api/comfy/free", "/api/explore/plan", "/api/explore/generate", "/api/explore/rate", "/api/explore/stop", "/api/explore/delete", "/api/explore/copy-gallery", "/api/explore/reset-scores", "/api/inspire/create", "/api/inspire/groups", "/api/inspire/expand", "/api/inspire/start", "/api/inspire/prepare", "/api/inspire/next", "/api/inspire/stop", "/api/inspire/adopt", "/api/inspire/copy-gallery", "/api/inspire/delete", "/api/gallery/import"):
             return self.send_bytes(404, b"Not found", "text/plain")
         cancel_token = None
         cancel_id = ""
@@ -1950,6 +2183,8 @@ class Handler(BaseHTTPRequestHandler):
         retry_id = ""
         try:
             n = int(self.headers.get("Content-Length", "0"))
+            if self.path in ("/api/video/generate", "/api/video-projects/create", "/api/video-projects/change") and n > 250_000_000:
+                raise HTTPRequestError(413, "動画入力が大きすぎます。画像は1枚20MB、参照画像の合計60MB以下にしてください。")
             if n < 0:
                 raise ValueError("Content-Lengthが不正です。")
             body = json.loads(self.rfile.read(n).decode())
@@ -1962,7 +2197,7 @@ class Handler(BaseHTTPRequestHandler):
                         with REQUEST_STAGES_LOCK:
                             LLM_RETRY_PROGRESS[retry_id] = {"attempt": attempt, "limit": limit}
                     retry_token = LLM_RETRY_OBSERVER.set(report_retry)
-            if self.path in ("/chat", "/api/explore/plan", "/api/inspire/create", "/api/inspire/expand", "/api/inspire/prepare", "/api/inspire/next"):
+            if self.path in ("/api/video/prompt/create", "/chat", "/api/explore/plan", "/api/inspire/create", "/api/inspire/expand", "/api/inspire/prepare", "/api/inspire/next"):
                 cancel_id = body.get("cancel_id")
                 if isinstance(cancel_id, str) and re.fullmatch(r"[a-zA-Z0-9-]{12,100}", cancel_id):
                     state = {"event": threading.Event(), "committed": False}
@@ -1990,8 +2225,38 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     result = save_comfy_connection(body)
                 return self.send_bytes(200, json.dumps(result).encode(), "application/json; charset=utf-8")
+            if self.path in ("/api/llm/unload", "/api/comfy/unload"):
+                result = manual_unload("llm" if self.path == "/api/llm/unload" else "comfy")
+                return self.send_bytes(200, json.dumps(result, ensure_ascii=False).encode(), "application/json; charset=utf-8")
+            if self.path == "/api/video-projects/export":
+                result = video_export.launch(body.get('project_id'))
+                return self.send_bytes(200, json.dumps(result, ensure_ascii=False).encode(), "application/json; charset=utf-8")
+            if self.path == "/api/video-projects/create":
+                result = {"project": video_projects.create(body, globals())}
+                return self.send_bytes(200, json.dumps(result, ensure_ascii=False).encode(), "application/json; charset=utf-8")
+            if self.path == "/api/video-projects/change":
+                result = video_projects.change(body, globals())
+                return self.send_bytes(200, json.dumps(result, ensure_ascii=False).encode(), "application/json; charset=utf-8")
+            if self.path == "/api/video/prompt/input":
+                import video_prompt
+                user,_,_=video_prompt.inputs(body)
+                return self.send_bytes(200,json.dumps({'user_prompt':user},ensure_ascii=False).encode(),'application/json; charset=utf-8')
+            if self.path == "/api/video/prompt/create":
+                import video_prompt
+                result = video_prompt.generate(body, globals())
+                commit_llm_request()
+                return self.send_bytes(200, json.dumps(result, ensure_ascii=False).encode(), "application/json; charset=utf-8")
+            if self.path == "/api/video/prompt":
+                result = {"prompt": video.compose_prompt(body), "warnings": video.prompt_warnings(body)}
+                return self.send_bytes(200, json.dumps(result, ensure_ascii=False).encode(), "application/json; charset=utf-8")
+            if self.path == "/api/video/generate":
+                result = video.start(body, globals())
+                return self.send_bytes(200, json.dumps(result, ensure_ascii=False).encode(), "application/json; charset=utf-8")
             if self.path == "/api/model-settings":
-                result = model_registry.save(body, comfy_url())
+                if body.get('action') == 'save_video_model':
+                    result = {"video_models": video.save_model_settings(body, model_registry.inventory(comfy_url()))}
+                else:
+                    result = model_registry.save(body, comfy_url())
                 return self.send_bytes(200, json.dumps(result, ensure_ascii=False).encode(), "application/json; charset=utf-8")
             if self.path == "/api/gallery/import":
                 result = gallery_import.import_image(body, globals())
@@ -2058,6 +2323,9 @@ class Handler(BaseHTTPRequestHandler):
                 set_gallery_favorite(gid, favorite)
                 payload = json.dumps({"gallery_id": gid, "favorite": favorite}, ensure_ascii=False).encode()
                 return self.send_bytes(200, payload, "application/json; charset=utf-8")
+            if self.path == "/api/gallery/order":
+                save_gallery_order(body.get("ids"))
+                return self.send_bytes(200, b"{}", "application/json")
             if self.path == "/api/gallery/delete":
                 gid = str(body.get("gallery_id", ""))
                 delete_gallery_image(gid)
@@ -2158,7 +2426,7 @@ class Handler(BaseHTTPRequestHandler):
 
             if from_edit:
                 if not selected_source:
-                    raise ValueError("先に右の画像をクリックして編集対象を選んでください。")
+                    raise ValueError("先に生成履歴の画像をクリックして編集対象を選んでください。")
                 source_image = selected_source
                 mode = "inpaint" if mask or edit_region else "full"
             else:
@@ -2264,8 +2532,8 @@ if __name__ == "__main__":
             continue
     if server is None:
         raise OSError("8765〜8774番ポートを使用できません。古いSceneLabウィンドウを閉じて再実行してください。")
-    url = f"http://127.0.0.1:{chosen_port}/?v=1.0"
-    print("SceneLab v1.0")
+    url = f"http://127.0.0.1:{chosen_port}/?v=1.1"
+    print("SceneLab v1.1")
     if chosen_port != PORT:
         print(f"※ {PORT}番ポートが使用中のため、{chosen_port}番ポートで起動します。")
     print(url)

@@ -1,0 +1,7 @@
+# Camera and staging
+- Explicit camera instructions take precedence. A fixed-camera request means no pan, zoom, push, orbit or cuts unless explicitly requested as well.
+- For I2V, default to the framing established by Picture 1 for simple subject-motion requests. For R2V, do not assume Picture 1 is an opening frame; use the requested composition and referenced subjects instead. Add camera movement only if it serves the request, such as tracking a moving subject or a restrained push-in for an expressive moment.
+- For creative briefs (commercial, dramatic reveal, etc.), actively choose purposeful camera movement or intentional stillness and coordinate it with the visual progression in creative-direction.md. For I2V, initial framing is an anchor, not a permanent constraint. For R2V, references are not automatically initial frames. Do not impose centering unless motivated. Do not invent scenery to justify it.
+- Use the official camera vocabulary naturally: push/pull, pan, truck, tilt, pedestal, arc, tracking, zoom, static. Distinguish optical zoom from physical movement. Add speed and amplitude only when useful.
+- Avoid incompatible simultaneous camera moves, arbitrary angle changes, and framing that requires unseen anatomy or objects unless the user asks for a reveal. Keep the main action readable and preserve spatial continuity.
+- Do not default to slow motion, handheld shake or rack focus. Use them when requested or clearly motivated by the brief. Cinematic briefs can justify expressive camera and lighting choices without explicit technique names.

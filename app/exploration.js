@@ -14,8 +14,10 @@ function node(tag,text,className){const e=document.createElement(tag);if(text!==
 function queueRating(rnd,idea){const key=rnd.id+':'+idea.id;pending.set(key,{session_id:session.id,round_id:rnd.id,idea_id:idea.id,score:idea.score,comment:idea.comment});clearTimeout(saveTimer);saveTimer=setTimeout(()=>flush().catch(()=>{}),450);}
 async function flush(){clearTimeout(saveTimer);if(saving)await saving;if(!pending.size)return;saving=(async()=>{while(pending.size){const [key,value]=pending.entries().next().value;try{await api('/api/explore/rate',value);}catch(e){say('評価を保存できませんでした。次の変更時またはラウンド開始時に再試行します。 '+e.message);throw e;}if(pending.get(key)===value)pending.delete(key);}if(notice.textContent.startsWith('評価を保存できませんでした。'))notice.textContent='';})();try{await saving;}finally{saving=null;}}
 window.exploreParameterModel=()=>session?.settings.model||null;
+window.exploreParameterSettings=()=>session?.settings||null;
+let parameterThemeKey;
 function render(){
- window.dispatchEvent(new Event('parameter-model-change'));
+ const nextParameterThemeKey=JSON.stringify([session?.id||null,session?.settings.model||null]);if(nextParameterThemeKey!==parameterThemeKey){parameterThemeKey=nextParameterThemeKey;window.dispatchEvent(new Event('parameter-model-change'));}
  byId('exploreSetup').hidden=!!session;
  byId('exploreDelete').hidden=!session;
  byId('exploreResetScores').hidden=!session;
@@ -27,9 +29,9 @@ function render(){
  start.hidden=!!last&&!['completed','stopped'].includes(last.status);
  if(!session)return;
  summary.append(node('div',session.theme,'exploreThemeText'));
- const cfg=session.settings;summary.append(node('div',`${modelLabel(cfg.model)} ｜ ${window.imageSizeLabel?.(cfg.model,cfg.width,cfg.height)??(cfg.width+' × '+cfg.height)}${cfg.character_name?' ｜ '+cfg.character_name:''}（このテーマ内で固定）`,'sub'));
+ const cfg=session.settings;summary.append(node('div',`${modelLabel(cfg.model)} ｜ ${window.imageSizeLabel?.(cfg.model,cfg.width,cfg.height)??(cfg.width+' × '+cfg.height)}${cfg.character_name?' ｜ '+cfg.character_name:''}`,'sub'));const lock=document.createElementNS('http://www.w3.org/2000/svg','svg');lock.setAttribute('viewBox','0 0 24 24');lock.setAttribute('width','14');lock.setAttribute('height','14');lock.setAttribute('fill','none');lock.setAttribute('stroke','currentColor');lock.setAttribute('stroke-width','1.7');lock.setAttribute('stroke-linecap','round');lock.classList.add('studioThemeLock');lock.setAttribute('role','img');lock.setAttribute('aria-label','このテーマ内で固定');lock.innerHTML='<title>このテーマ内で固定</title><path d="M7 10V7a5 5 0 0 1 10 0v3 M5 10h14v11H5z M12 14v3"/>';summary.lastElementChild.append(lock);
  for(const rnd of [...session.rounds].reverse()){
-  const section=node('section',undefined,'exploreRound');section.append(node('h3',`ラウンド ${rnd.number}${rnd.id===last.id&&rnd.status==='stopped'?' ・途中中止':''}`));const grid=node('div',undefined,'exploreGrid');section.append(grid);
+  const section=node('section',undefined,'exploreRound');const roundHeading=node('h3');roundHeading.append(node('span','ラウンド'+rnd.number));if(rnd.status==='stopped')roundHeading.append(node('span','途中中止','studioRoundStopped'));roundHeading.append(node('span',rnd.ideas.filter(idea=>idea.image).length+' / '+rnd.ideas.length+'枚','studioRoundCount'));section.append(roundHeading);const grid=node('div',undefined,'exploreGrid');section.append(grid);
   for(const idea of rnd.ideas){
    if(rnd.id!==last.id&&!idea.image)continue;
    const card=node('article',undefined,'exploreCard'),titleRow=node('div',undefined,'imageTitleRow');titleRow.append(node('h4',idea.title));card.append(titleRow);
@@ -56,7 +58,7 @@ function render(){
  document.querySelectorAll('#exploreRounds button,#exploreRounds textarea').forEach(el=>el.disabled=busy);
 }
 async function refreshList(){const data=await api('/api/explore');picker.replaceChildren(new Option('新しいテーマ',''));for(const item of data.sessions)picker.add(new Option(item.theme.replace(/\s+/g,' ').slice(0,60),item.id));picker.value=session?.id||'';}
-async function selectSession(id){await flush();session=id?(await api('/api/explore?id='+encodeURIComponent(id))).session:null;byId('exploreCount').value=String(session?.settings.count||4);render();say(session?'画像を評価し、次のラウンドへ進めます。':'テーマまたは最終プロンプトを入力し、開始方法を選んでください。');}
+async function selectSession(id){await flush();session=id?(await api('/api/explore?id='+encodeURIComponent(id))).session:null;byId('exploreCount').value=String(session?.settings.count||4);render();say('');}
 picker.onchange=()=>{const id=picker.value;picker.disabled=true;selectSession(id).catch(e=>{picker.value=session?.id||'';say(e.message);}).finally(()=>{picker.disabled=false;});};
 byId('exploreNew').onclick=async()=>{try{await selectSession('');picker.value='';theme.value='';theme.focus();}catch(e){say(e.message);}};
 byId('exploreResetScores').onclick=async()=>{

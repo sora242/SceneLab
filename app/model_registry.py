@@ -164,6 +164,8 @@ def check(model, info):
     return {'ready': not errors, 'errors': errors}
 
 def status(url):
+    import video
+
     models = listing()
     try:
         info = inventory(url)
@@ -171,9 +173,9 @@ def status(url):
                 'loras': sorted(set(choices(info, 'LoraLoader', 'lora_name') + choices(info, 'LoraLoaderModelOnly', 'lora_name'))),
                 'edit_samplers': choices(info, 'KSamplerSelect', 'sampler_name'),
                 'samplers': choices(info, 'KSampler', 'sampler_name'), 'schedulers': choices(info, 'KSampler', 'scheduler'),
-                'models': [{**m, 'check': check(m, info)} for m in models]}
+                'models': [{**m, 'check': check(m, info)} for m in models], 'video_models': video.model_settings(info)}
     except (OSError, ValueError) as exc:
-        return {'connected': False, 'url': url, 'error': str(exc), 'models': [{**m, 'check': None} for m in models]}
+        return {'connected': False, 'url': url, 'error': str(exc), 'models': [{**m, 'check': None} for m in models], 'video_models': video.model_settings()}
 
 def parse_edit_sigmas(text):
     if not isinstance(text, str) or len(text) > 10000:

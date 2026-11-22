@@ -1,3 +1,18 @@
+function onBackdropClick(modal,close=()=>modal.close()){
+ function isBackdrop(event){
+  if(event.target!==modal)return false;
+  const bounds=modal.getBoundingClientRect();
+  return event.clientX<bounds.left||event.clientX>=bounds.right||
+         event.clientY<bounds.top||event.clientY>=bounds.bottom;
+ }
+ let pressedBackdrop=false;
+ modal.addEventListener('pointerdown',event=>{pressedBackdrop=event.button===0&&isBackdrop(event);});
+ modal.addEventListener('click',event=>{
+  if(pressedBackdrop&&isBackdrop(event))close();
+  pressedBackdrop=false;
+ });
+}
+
 // Application confirmation is independent of browser confirm() suppression.
 let activeAppConfirmation=null;
 function appConfirm(message,options={}){
@@ -11,7 +26,7 @@ function appConfirm(message,options={}){
   const actions=document.createElement('div');actions.className='appConfirmActions';
   const cancel=document.createElement('button');cancel.type='button';cancel.className='mutedSmall';cancel.textContent='キャンセル';cancel.autofocus=true;
   const accept=document.createElement('button');accept.type='button';accept.className='dangerSmall';accept.textContent=options.confirmLabel||'削除する';
-  actions.append(cancel,accept);dialog.append(title,text,actions);document.body.append(dialog);
+  actions.append(cancel,accept);dialog.append(title,text);if(options.warning){const warning=document.createElement('p');warning.id='appConfirmWarning';warning.className='appConfirmWarning';warning.textContent=options.warning;dialog.append(warning);dialog.setAttribute('aria-describedby','appConfirmMessage appConfirmWarning');}dialog.append(actions);document.body.append(dialog);
   activeAppConfirmation=dialog;
   let settled=false;
   function finish(confirmed){
@@ -23,6 +38,7 @@ function appConfirm(message,options={}){
   cancel.onclick=()=>finish(false);accept.onclick=()=>finish(true);
   dialog.addEventListener('cancel',event=>{event.preventDefault();finish(false);});
   dialog.addEventListener('close',()=>finish(false));
+  if(options.dismissOnBackdrop)onBackdropClick(dialog,()=>finish(false));
   try{dialog.showModal();cancel.focus();}catch(_e){finish(false);}
  });
 }

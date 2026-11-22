@@ -1,0 +1,37 @@
+<section id="videoView" class="view"><div class="videoPage">
+<section class="videoProjects" aria-label="動画">
+<div id="videoProjectContent">
+<div class="videoScenesBoard">
+<nav class="videoSceneRail" aria-label="動画プロジェクトとシーン">
+<div class="videoProjectPicker">
+<div class="videoProjectPickerActions">
+<button type="button" id="videoProjectCreate" class="secondary">＋ 新しい動画</button>
+<button type="button" id="videoProjectRename" class="secondary" aria-label="動画プロジェクト名を変更" title="動画プロジェクト名を変更" disabled><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m14 5 5 5M4 20l4.5-1 11-11a2.1 2.1 0 0 0 0-3l-.5-.5a2.1 2.1 0 0 0-3 0l-11 11L4 20Z"/></svg></button>
+<button type="button" id="videoProjectDelete" class="dangerSmall" aria-label="動画プロジェクトを削除" title="動画プロジェクトを削除" disabled><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h18M8 6V3h8v3M5 6l1 15h12l1-15M10 10v7m4-7v7"/></svg></button>
+</div>
+<label class="videoLabel"><span>保存した動画プロジェクト</span><select id="videoProjectSelect" class="select"><option value="">動画を選択</option></select></label>
+</div>
+<div class="videoSceneList"></div>
+<div class="videoProjectActions">
+<button type="button" id="videoProjectPreview" class="secondary" disabled>連続再生</button>
+<button type="button" id="videoProjectExport" class="secondary" disabled><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4"/></svg>MP4出力</button>
+</div>
+</nav>
+<div class="videoThemeEmpty"><h2>新しい動画を作りましょう</h2><p class="sub">プロジェクト名を入力し、シーンごとに素材や動作指示を設定します。</p></div>
+<div hidden></div>
+</div>
+</div><p id="videoProjectStatus" class="editorHelp" role="status" aria-live="polite"></p>
+</section><div class="videoHead" hidden><span id="videoModeBadge"></span></div>
+<div class="videoLayout" hidden inert><div class="videoCard">
+<label class="videoLabel">生成方式<select id="videoMode" class="select"><option value="i2v">初期フレーム（I2V）</option><option value="reference">参照画像（R2V）</option></select></label><label class="videoLabel">LoRA<select id="videoTurboVariant" class="select"><option value="8step">8 Steps版</option><option value="4step">4 Steps版</option><option value="off">Turbo不使用</option></select></label><p id="videoMethodHelp" class="sub"></p>
+<h3 id="videoSourceTitle">1. 開始画像</h3><div class="videoActions"><button type="button" id="videoChooseFile" class="secondary">画像ファイルを選ぶ</button><input id="videoFile" type="file" accept="image/png,image/jpeg,image/webp" hidden><button type="button" id="videoGalleryOpen" class="secondary">ギャラリーから選ぶ</button><button id="videoUseSelected" class="secondary">選択中のギャラリー画像を使う</button></div>
+<img id="videoSource" alt="動画の開始画像" hidden><p id="videoSourceHint" class="sub">画像を選ぶと、ここにプレビューを表示します。</p>
+<h3>2. 動き</h3><div class="videoActions"><button type="button" class="mutedSmall" data-video-preset="hair">髪の揺れ・まばたき</button><button type="button" class="mutedSmall" data-video-preset="smile">小さく微笑む</button><button type="button" class="mutedSmall" data-video-preset="turn">少し振り向く</button></div>
+<label class="videoLabel">動きのプロンプト<textarea id="videoPrompt" rows="6" maxlength="12000" placeholder="例：カメラは固定。穏やかな風で髪が軽く揺れ、一度まばたきする。"></textarea></label><p class="sub">LLMは使用せず動画モデルに渡します。参照画像方式では、下の用途・特徴から送信全文を組み立てます。英語の作例ボタンも使えます。</p>
+<div id="videoReferenceEditor"></div><h3>3. 生成設定</h3><div class="videoSettings"><label class="videoLabel">画面サイズ<select id="videoSize" class="select"><option value="640,640">正方形・軽量 640 × 640</option><option value="832,480">横長・軽量 832 × 480</option><option value="480,832">縦長・軽量 480 × 832</option><option value="768,768">正方形 768 × 768</option><option value="1344,768">横長 1344 × 768</option><option value="768,1344">縦長 768 × 1344</option></select></label><label class="videoLabel">長さ（秒）<input id="videoDuration" type="number" min="4" max="15" step="1" value="4"></label><label class="videoLabel">Steps<input id="videoSteps" type="number" min="1" max="50" step="1" value="8"></label><label class="videoLabel">Seed（空欄で自動）<input id="videoSeed" type="text" inputmode="numeric" placeholder="自動"></label></div>
+<div class="videoActions" aria-label="動画の長さ"><span class="sub">長さの作例：</span><button type="button" class="mutedSmall" data-video-duration="4">4秒</button><button type="button" class="mutedSmall" data-video-duration="8">8秒</button><button type="button" class="mutedSmall" data-video-duration="12">12秒</button></div>
+<p id="videoTurboHint" class="sub">Turbo LoRA適用・強度1.0。まずは8 Stepsで試してください。</p>
+<p class="sub">24fps。長さはモデルのフレーム単位に合わせるため、4秒指定は約4.46秒、8秒は8秒、12秒は約12.25秒になります。画像と同じ縦横比を選ぶと構図を保ちやすくなります。</p>
+<div class="videoActions"><button id="videoCheck" class="secondary">ComfyUIの準備を確認</button><button id="videoGenerate" class="primarySmall">動画を生成</button></div><p id="videoReadiness" class="sub" role="status"></p><p id="videoStatus" class="editorHelp" role="status" aria-live="polite"></p><p class="sub">生成中に画面を切り替えても処理は続きます。SceneLabを終了すると完了した動画を取り込めなくなるため、生成完了まで起動しておいてください。</p>
+</div><div class="videoCard"><h3>生成した動画</h3><p id="videoEmpty" class="sub">生成した動画はここで再生できます。動画・開始画像・設定は自動保存されます。</p><div id="videoResults"></div></div></div>
+</div></section>
