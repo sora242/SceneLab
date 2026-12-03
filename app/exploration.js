@@ -107,6 +107,7 @@ async function run(makePlan,fromPrompt=false){
  if(busy)return;
  if(makePlan&&!byId('exploreCount').reportValidity())return;
  if(send.disabled){say('ほかの生成・会話が完了してから開始してください。');return;}
+ const startingConfig=session?{session_id:session.id,count:Number(byId('exploreCount').value)}:{theme:theme.value.trim(),from_final_prompt:fromPrompt,count:Number(byId('exploreCount').value),model:generationModel.value,width:snapDim(widthInput),height:snapDim(heightInput),character_id:window.characterForGeneration?window.characterForGeneration():selectedCharacterId};
  try{await flush();}catch(e){return;}
  if(makePlan&&!session&&!theme.value.trim()){say('テーマまたは最終プロンプトを入力してください。');theme.focus();return;}
  if(makePlan&&session&&!session.rounds.some(r=>r.ideas.some(i=>i.image))){say('画像を1枚以上生成してください。');return;}
@@ -115,7 +116,7 @@ async function run(makePlan,fromPrompt=false){
  modeProgressActive=true;notice.hidden=true;const endProgress=startModeProgress('探索',()=>stop.onclick());
  try{
   if(makePlan){progressCancel.textContent='中止';say('AIが複数のプロンプトを作成しています…');
-   const cfg=session?{session_id:session.id,count:Number(byId('exploreCount').value)}:{theme:theme.value.trim(),from_final_prompt:fromPrompt,count:Number(byId('exploreCount').value),model:generationModel.value,width:snapDim(widthInput),height:snapDim(heightInput),character_id:window.characterForGeneration?window.characterForGeneration():selectedCharacterId};
+   const cfg=startingConfig;
    const data=await cancellableApi('/api/explore/plan',cfg);session=data.session;render();await refreshList();
   }
   if(!stopRequested)progressCancel.textContent='この1枚の完了後に中止';

@@ -47,7 +47,7 @@ H3 Skillを手動配置する場合は[詳しい説明書](app/README.txt)を参
 - Z-Image Turbo
 - Anima Aesthetic v1.1 / Anima Turbo v1.1
 
-キャラクターの参照画像を使った新規生成は、Qwen-Image 2.1/Turboのみ対応しています。
+Qwen-Image 2.1/Turboでは、チャットと編集の「参照画像」から、画像ごとの用途や登録済みキャラクターを指定できます。
 
 SDXL・AnimaではLoRA・トリガーワードを設定でき、モデル・モード別に設定を保存します。SDXL・Anima・Qwenではネガティブプロンプトを指定できます。
 

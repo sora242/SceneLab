@@ -47,8 +47,8 @@
  });
  const title=document.createElement('h2');title.textContent='設定';
  const intro=document.createElement('p');intro.textContent='LLMとComfyUIの接続先、画像・動画モデルのファイルを設定します。';
- const wrap=document.createElement('div');wrap.className='modelSettingsPage';wrap.append(title,intro,llmConnectionCard(),connection,imageModels.section,videoModels.section);page.append(wrap);
- const panel=document.createElement('div');panel.id='modelParameters';panel.className='controlGroup';el('leftPanel').append(panel);const modifierPanel=document.createElement('div');modifierPanel.id='modelModifiers';modifierPanel.className='controlGroup';el('characterGroup').before(modifierPanel);const referenceHint=document.createElement('div');referenceHint.id='characterReferenceHint';referenceHint.className='controlGroup sub';referenceHint.textContent='キャラクターの参照画像は使いません。';referenceHint.hidden=true;el('characterGroup').before(referenceHint);
+ const wrap=document.createElement('div');wrap.className='modelSettingsPage';wrap.append(title,intro,llmConnectionCard(),connection,imageModels.section,videoModels.section,mediaToolsCard());page.append(wrap);
+ const panel=document.createElement('div');panel.id='modelParameters';panel.className='controlGroup';el('leftPanel').append(panel);const modifierPanel=document.createElement('div');modifierPanel.id='modelModifiers';modifierPanel.className='controlGroup';el('imageReferenceGroup').before(modifierPanel);const referenceHint=document.createElement('div');referenceHint.id='characterReferenceHint';referenceHint.className='controlGroup sub';referenceHint.textContent='キャラクターの参照画像は使いません。';referenceHint.hidden=true;el('characterGroup').before(referenceHint);
  const sizeGroup=el('sizeGroup');
  const sizeHint=document.createElement('div');
  sizeHint.className='sub';
@@ -87,6 +87,17 @@
  }
  const originalLabel=modelLabel;modelLabel=value=>data.models.find(m=>m.id===value)?.label||originalLabel(value);
  function removeButton(text,action){const b=button(text,action);b.classList.add('danger');return b;}
+ function mediaToolsCard(){
+  const section=document.createElement('section');section.className='modelSettingsCard';section.id='mediaToolsSettings';
+  const title=document.createElement('h3');title.textContent='画像・動画ツール';
+  const hint=document.createElement('p');hint.className='sub';hint.textContent='チェックすると、拡大画像と画像・動画のダウンロードからプロンプト・ワークフローなどのメタデータを除きます。';
+  const report=document.createElement('p');report.className='sub';report.setAttribute('role','status');let enabled=false;
+  const label=document.createElement('label'),toggle=document.createElement('input');toggle.type='checkbox';toggle.id='removeMediaMetadata';toggle.disabled=true;label.append(toggle,document.createTextNode(' メタデータを削除'));
+  toggle.onchange=async()=>{toggle.disabled=true;report.textContent='';try{const value=await api('/api/media-tools',{remove_metadata:toggle.checked});apply(value);refreshVisibleImages();}catch(error){toggle.checked=enabled;report.textContent=error.message;}finally{toggle.disabled=false;}};
+  function apply(value){enabled=value.remove_metadata;toggle.checked=enabled;}
+  function refreshVisibleImages(){const version=String(Date.now());for(const image of document.querySelectorAll('img[src]')){try{const url=new URL(image.getAttribute('src'),location.href);if(url.origin!==location.origin||!['http:','https:'].includes(url.protocol))continue;url.searchParams.set('_media_policy',version);image.src=url.href;}catch{}}}
+  section.append(title,label,hint,report);api('/api/media-tools').then(apply).catch(error=>report.textContent=error.message).finally(()=>toggle.disabled=false);return section;
+ }
  function button(text,action){const b=document.createElement('button');b.type='button';b.className='secondary';b.textContent=text;b.onclick=action;return b;}
  async function api(path,body){const r=await fetch(path,body?{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)}:{});const d=await readApiResponse(r);if(!r.ok)throw Error(d.error||'設定を取得できません。');return d;}
  function llmConnectionCard(){
@@ -289,30 +300,31 @@
  window.flushParameterSaves=async()=>{const active=document.activeElement;if(active?.matches('#modelParameters [data-parameter]'))active.dispatchEvent(new Event('change'));await pending;const failure=failures.get(currentModel()+':'+view+':modifiers')||failures.get(currentModel()+':'+view)||failures.get(currentModel()+':files')||failures.get(currentModel()+':upsamplers');if(failure)throw Error('パラメータを保存できていません：'+failure);};
  const modifierDrafts=new Map();
  const modifierModal=document.createElement('div');modifierModal.className='modalBackdrop';
- const modifierBox=document.createElement('div');modifierBox.className='modal studioModifierDialog';modifierBox.setAttribute('role','dialog');modifierBox.setAttribute('aria-modal','true');modifierBox.setAttribute('aria-label','LoRA・キーワード');
+ const modifierBox=document.createElement('div');modifierBox.className='modal studioModifierDialog';modifierBox.setAttribute('role','dialog');modifierBox.setAttribute('aria-modal','true');modifierBox.setAttribute('aria-label','キーワード');
  modifierModal.append(modifierBox);document.body.append(modifierModal);
  let modifierOpener=null,modifierContext=null;
  function closeModifiers(){modifierModal.classList.remove('open');modifierOpener?.focus();}
  modifierModal.addEventListener('click',e=>{if(e.target===modifierModal)closeModifiers();});
  modifierModal.addEventListener('keydown',e=>{if(e.key==='Escape'){closeModifiers();return;}if(e.key==='Tab'){const items=[...modifierBox.querySelectorAll('button,input,textarea,select')].filter(n=>!n.disabled);const first=items[0],last=items.at(-1);if(e.shiftKey&&document.activeElement===first){e.preventDefault();last?.focus();}else if(!e.shiftKey&&document.activeElement===last){e.preventDefault();first?.focus();}}});
+ function modifierSupportsLora(model){return ['sdxl','anima'].includes(model.backend);}
+ function modifierLabel(model){return modifierSupportsLora(model)?'LoRA・キーワード':'キーワード';}
  function modifierDefaults(mode){return {keywords:'',negative_prompt:'',loras:[]};}
  function modifierValue(model,mode){const key=model.id+':'+mode;if(!modifierDrafts.has(key)){const value=structuredClone(model.mode_modifiers?.[mode]||modifierDefaults(mode));modifierDrafts.set(key,value);}return modifierDrafts.get(key);}
  function renderModifierButton(model){
-  if(model.backend==='user_workflow')return;
   const mode=view,value=modifierValue(model,mode);
-  const b=button('LoRA・キーワード',()=>{modifierOpener=b;openModifiers(model,mode,value);});b.style.width='100%';b.style.marginBottom='14px';modifierPanel.append(b);const brief=document.createElement('div');brief.className='studioModifierSummary';const update=()=>{brief.textContent=(value.loras||[]).filter(item=>item.enabled).length+'件有効'+(value.keywords?' ／ 固定キーワードあり':'')+(value.negative_prompt?' ／ ネガティブあり':'');};update();b.addEventListener('click',()=>{modifierBox.oninput=update;modifierBox.onchange=update;});modifierPanel.append(brief);
+  const b=button(modifierLabel(model),()=>{modifierOpener=b;openModifiers(model,mode,value);});b.style.width='100%';b.style.marginBottom='14px';modifierPanel.append(b);const brief=document.createElement('div');brief.className='studioModifierSummary';const update=()=>{brief.textContent=!modifierSupportsLora(model)?([value.keywords?'固定キーワードあり':'',value.negative_prompt?'ネガティブあり':''].filter(Boolean).join(' ／ ')||'未設定'):(value.loras||[]).filter(item=>item.enabled).length+'件有効'+(value.keywords?' ／ 固定キーワードあり':'')+(value.negative_prompt?' ／ ネガティブあり':'');};update();b.addEventListener('click',()=>{modifierBox.oninput=update;modifierBox.onchange=update;});modifierPanel.append(brief);
  }
  function openModifiers(model,mode,value){modifierContext=model.id+':'+mode;
   const failureKey=model.id+':'+mode+':modifiers';
-  modifierBox.replaceChildren();
-  const title=document.createElement('div');title.className='modalTitle';title.textContent='LoRA・キーワード';modifierBox.append(title);
+  modifierBox.replaceChildren();modifierBox.setAttribute('aria-label',modifierLabel(model));
+  const title=document.createElement('div');title.className='modalTitle';title.textContent=modifierLabel(model);modifierBox.append(title);
   const scope=document.createElement('p');scope.className='studioModifierSummary';scope.textContent=model.label+' / '+({chat:'チャット',edit:'編集',explore:'探索',inspire:'ひらめき'}[mode]||mode)+' / 自動保存';modifierBox.append(scope);
   const fields=document.createElement('div');fields.className='studioModifierFields';modifierBox.append(fields);
-  const hint=document.createElement('p');hint.className='sub';hint.textContent=model.label+' ／ このモデル・モード専用。変更は自動保存されます。キーワード・ネガティブプロンプトはLLMに渡さず、プロンプト拡張後に画像モデルへ直接追加します。既定のネガティブがある場合は残します。';fields.before(hint);
+  const hint=document.createElement('p');hint.className='sub';hint.textContent=model.backend==='user_workflow'?'このモデル・モード専用。変更は自動保存されます。固定キーワード・ネガティブプロンプトはLLMに渡さず画像モデルへ直接追加します。既定のネガティブがある場合は残します。':model.label+' ／ このモデル・モード専用。変更は自動保存されます。キーワード・ネガティブプロンプトはLLMに渡さず、プロンプト拡張後に画像モデルへ直接追加します。既定のネガティブがある場合は残します。';fields.before(hint);
   const note=document.createElement('p');note.className='sub';note.setAttribute('role','status');note.textContent=failures.get(failureKey)||'';
-  function save(){const brief=modifierPanel.querySelector('.studioModifierSummary');if(brief)brief.textContent=(value.loras||[]).filter(item=>item.enabled).length+'件有効'+(value.keywords?' ／ 固定キーワードあり':'')+(value.negative_prompt?' ／ ネガティブあり':'');const snapshot=structuredClone(value);note.textContent='保存中…';pending=pending.then(async()=>{try{const result=await api('/api/model-settings',{id:model.id,parameter_mode:mode,modifiers:snapshot});data.models=data.models.map(m=>m.id===model.id?result.model:m);failures.delete(failureKey);note.textContent='保存しました';}catch(e){failures.set(failureKey,e.message);note.textContent='保存できません：'+e.message;}});}
+  function save(){const brief=modifierPanel.querySelector('.studioModifierSummary');if(brief)brief.textContent=!modifierSupportsLora(model)?([value.keywords?'固定キーワードあり':'',value.negative_prompt?'ネガティブあり':''].filter(Boolean).join(' ／ ')||'未設定'):(value.loras||[]).filter(item=>item.enabled).length+'件有効'+(value.keywords?' ／ 固定キーワードあり':'')+(value.negative_prompt?' ／ ネガティブあり':'');const snapshot=structuredClone(value);note.textContent='保存中…';pending=pending.then(async()=>{try{const result=await api('/api/model-settings',{id:model.id,parameter_mode:mode,modifiers:snapshot});data.models=data.models.map(m=>m.id===model.id?result.model:m);failures.delete(failureKey);note.textContent='保存しました';}catch(e){failures.set(failureKey,e.message);note.textContent='保存できません：'+e.message;}});}
   const common=document.createElement('textarea');common.rows=3;common.maxLength=10000;common.value=value.keywords;common.placeholder='例：soft lighting, detailed texture';field(fields,'固定キーワード',common);common.oninput=()=>{value.keywords=common.value;save();};
-  if(['sdxl','anima','qwen21'].includes(model.backend)){
+  if(['sdxl','anima','qwen21'].includes(model.backend)||(model.backend==='user_workflow'&&model.bindings?.negative_prompt)){
    const negative=document.createElement('textarea');negative.rows=3;negative.maxLength=10000;negative.value=value.negative_prompt||'';negative.placeholder='例：blurry, unwanted text';
    field(fields,'ネガティブプロンプト',negative);negative.oninput=()=>{value.negative_prompt=negative.value;save();};
    const negativeHint=document.createElement('p');negativeHint.className='sub';
@@ -321,9 +333,9 @@
    negativeHint.textContent=Number(sampling.cfg)===1?'現在はCFG 1のため、通常ネガティブは効きません。Turbo・蒸留モデルのCFG変更は推奨設定を確認してください。':'';negativeHint.hidden=!negativeHint.textContent;
    modifierBox.append(negativeHint);
   }else{
-   const unsupported=document.createElement('p');unsupported.className='sub';unsupported.textContent='このモデルの現行ワークフローは通常のネガティブプロンプトに対応していません。';modifierBox.append(unsupported);
+   const unsupported=document.createElement('p');unsupported.className='sub';unsupported.textContent=model.backend==='user_workflow'?'ネガティブプロンプトは、設定画面で入力先を指定すると使用できます。':'このモデルの現行ワークフローは通常のネガティブプロンプトに対応していません。';modifierBox.append(unsupported);
   }
-  if(['sdxl','anima'].includes(model.backend)){
+  if(modifierSupportsLora(model)){
    const help=document.createElement('p');help.className='sub';help.textContent='選択中のモデルに対応したLoRAを指定してください。';modifierBox.append(help);
    const rows=document.createElement('div');modifierBox.append(rows);
    function drawRows(){rows.replaceChildren();for(const [i,item] of value.loras.entries()){
@@ -346,11 +358,11 @@
    modifierBox.append(button('LoRA一覧を更新',async()=>{note.textContent='取得中…';try{const result=await api('/api/model-settings');if(!result.connected)throw Error(result.error||'ComfyUIに接続できません。');data.loras=result.loras||[];fillChooser();drawRows();note.textContent=data.loras.length?'一覧を更新しました。':'LoRAがありません。ComfyUIのlorasフォルダーに配置してください。';}catch(e){note.textContent=e.message;}}));
   }
   const actions=document.createElement('div');actions.className='modalActions';actions.append(button('閉じる',closeModifiers));modifierBox.append(note,actions);
-  modifierModal.classList.add('open');common.focus();
+  modifierModal.classList.add('open');(fields.querySelector('textarea')||common).focus();
  }
 
- function renderParameters(){const model=data.models.find(m=>m.id===currentModel());if(modifierContext!==model?.id+':'+view)modifierModal.classList.remove('open');syncSizeControls(model);const qwen=model?.backend==='qwen21';referenceHint.hidden=!model||qwen||!['chat','explore','inspire'].includes(view);modifierPanel.classList.toggle('studioNoCharacterReference',!referenceHint.hidden);el('characterGroup').classList.toggle('hidden',!qwen||!['chat','explore','inspire'].includes(view));if(modifierModal.classList.contains('open'))modifierOpener=null;panel.replaceChildren();modifierPanel.replaceChildren();panel.hidden=!['chat','edit','explore','inspire'].includes(view);modifierPanel.hidden=panel.hidden||!model||model.backend==='user_workflow';if(panel.hidden)return;
-  if(!model){panel.textContent=data.models.length?'このテーマの画像モデルが見つかりません。モデル設定を確認してください。':'パラメータを読み込んでいます…';return;}const customWorkflow=model.backend==='user_workflow';if(customWorkflow){const note=document.createElement('p');note.className='sub';note.textContent='新規生成専用。Steps・CFG・モデルファイルは登録JSONの値を使用します。サイズ・seedも入力先を指定した場合のみ変更します。未指定のseedでは同じ結果になることがあります。';panel.append(note);if(!model.bindings?.seed)return;}
+ function renderParameters(){const model=data.models.find(m=>m.id===currentModel());if(modifierContext!==model?.id+':'+view)modifierModal.classList.remove('open');syncSizeControls(model);const qwen=model?.backend==='qwen21';referenceHint.hidden=!model||qwen||!['chat','explore','inspire'].includes(view);modifierPanel.classList.toggle('studioNoCharacterReference',!referenceHint.hidden);el('characterGroup').classList.toggle('hidden',!qwen||!['explore','inspire'].includes(view));el('imageReferenceGroup').hidden=!qwen||!['chat','edit'].includes(view);if(modifierModal.classList.contains('open'))modifierOpener=null;panel.replaceChildren();modifierPanel.replaceChildren();panel.hidden=!['chat','edit','explore','inspire'].includes(view);modifierPanel.hidden=panel.hidden||!model;if(panel.hidden)return;
+  if(!model){panel.textContent=data.models.length?'このテーマの画像モデルが見つかりません。モデル設定を確認してください。':'パラメータを読み込んでいます…';return;}const customWorkflow=model.backend==='user_workflow';if(customWorkflow){const note=document.createElement('p');note.className='sub';note.textContent='新規生成専用。Steps・CFG・モデルファイルは登録JSONの値を使用します。サイズ・seedも入力先を指定した場合のみ変更します。未指定のseedでは同じ結果になることがあります。';panel.append(note);if(!model.bindings?.seed){renderModifierButton(model);return;}}
   renderModifierButton(model);if(modifierModal.classList.contains('open'))modifierOpener=modifierPanel.querySelector('button');
   const mode=view,group=mode==='edit'&&model.edit_sampling?'edit_sampling':'sampling',key=model.id+':'+mode;
   const values=drafts.get(key)||{...model[group],...(model.mode_parameters?.[mode]||{})};drafts.set(key,values);
@@ -544,7 +556,11 @@
  }
  function renderWorkflowCard(model,section,report){
   const hint=document.createElement('p');hint.className='sub';hint.textContent='新規生成専用 ／ JSON内のモデル・パラメータを使用。変更する場合はJSONを修正して再登録してください。';section.append(hint);
-  for(const [name,target] of Object.entries(model.bindings)){const line=document.createElement('div');line.className='sub';line.textContent=({prompt:'プロンプト',seed:'seed（自動／固定を選択可）',width:'幅',height:'高さ'}[name])+': '+target.join(' / ');section.append(line);}
+  for(const [name,target] of Object.entries(model.bindings)){const line=document.createElement('div');line.className='sub';line.textContent=({prompt:'プロンプト',negative_prompt:'ネガティブプロンプト',seed:'seed（自動／固定を選択可）',width:'幅',height:'高さ'}[name])+': '+target.join(' / ');section.append(line);}
+  const negativeInput=document.createElement('select');negativeInput.className='select';negativeInput.add(new Option('未指定：JSONの値を使用',''));
+  for(const [id,node] of Object.entries(model.graph))for(const [name,value] of Object.entries(node.inputs))if(typeof value==='string')negativeInput.add(new Option((node._meta?.title||node.class_type)+' ['+id+'] / '+name+' = '+value.slice(0,70),JSON.stringify([id,name])));
+  negativeInput.value=model.bindings.negative_prompt?JSON.stringify(model.bindings.negative_prompt):'';field(section,'ネガティブプロンプト入力先',negativeInput);
+  negativeInput.onchange=async()=>{negativeInput.disabled=true;try{await pending;const bindings={...model.bindings};if(negativeInput.value)bindings.negative_prompt=JSON.parse(negativeInput.value);else delete bindings.negative_prompt;await api('/api/model-settings',{action:'update_workflow_bindings',id:model.id,bindings});await load();}catch(error){negativeInput.value=model.bindings.negative_prompt?JSON.stringify(model.bindings.negative_prompt):'';report.textContent=error.message;}finally{negativeInput.disabled=false;}};
   const test=trialButton(model,report,1024,'ワークフロー動作確認');
   const remove=removeButton('追加モデルを削除',async()=>{if(!await appConfirm(model.label+' の登録を削除しますか？'))return;try{await pending;await api('/api/model-settings',{action:'remove_custom',id:model.id});await load();}catch(e){report.textContent=e.message;}});section.append(test,remove);
  }
@@ -554,9 +570,9 @@
   const mappings=document.createElement('div'),note=document.createElement('p');note.className='sub';note.setAttribute('role','status');box.append(mappings,note);let graph=null,inputs={},output=null;
   const add=button('モデルを登録',async()=>{add.disabled=true;try{await pending;const bindings={};for(const [key,input] of Object.entries(inputs))if(input.value)bindings[key]=JSON.parse(input.value);await api('/api/model-settings',{action:'add_workflow',label:name.value,graph,bindings,output_node:output.value});await load();state.textContent='登録しました。新規生成を1枚試して確認してください。';}catch(e){note.textContent=e.message;}finally{add.disabled=!graph||!data.connected;}});add.disabled=true;box.append(add);
   file.onchange=async()=>{graph=null;inputs={};output=null;mappings.replaceChildren();add.disabled=true;try{const selected=file.files[0];if(!selected)return;if(selected.size>5*1024*1024)throw Error('JSONは5MB以下にしてください。');const parsed=JSON.parse(await selected.text());const entries=Object.entries(parsed);if(!entries.length||entries.some(([id,n])=>!n||typeof n.class_type!=='string'||!n.inputs||typeof n.inputs!=='object')||Array.isArray(parsed))throw Error('API形式JSONを選んでください。通常の画面保存JSONは使えません。');graph=parsed;if(!name.value)name.value=selected.name.replace(/\.json$/i,'');
-   for(const [key,label] of [['prompt','プロンプト入力先（必須）'],['seed','seed入力先（任意）'],['width','幅の入力先（任意）'],['height','高さの入力先（任意）']]){
+   for(const [key,label] of [['prompt','プロンプト入力先（必須）'],['negative_prompt','ネガティブプロンプト入力先（任意）'],['seed','seed入力先（任意）'],['width','幅の入力先（任意）'],['height','高さの入力先（任意）']]){
     const input=document.createElement('select');input.className='select';const empty=document.createElement('option');empty.value='';empty.textContent=key==='prompt'?'入力先を選択してください':'未指定：JSONの値を使用';input.append(empty);
-    const candidates=[];for(const [id,node] of entries)for(const [fieldName,value] of Object.entries(node.inputs))if((key==='prompt'&&typeof value==='string')||(key!=='prompt'&&Number.isSafeInteger(value))){candidates.push({id,node,fieldName,value});}
+    const candidates=[];for(const [id,node] of entries)for(const [fieldName,value] of Object.entries(node.inputs))if((['prompt','negative_prompt'].includes(key)&&typeof value==='string')||(!['prompt','negative_prompt'].includes(key)&&Number.isSafeInteger(value))){candidates.push({id,node,fieldName,value});}
     candidates.sort((a,b)=>Number(b.fieldName===(key==='prompt'?'text':key))-Number(a.fieldName===(key==='prompt'?'text':key)));
     for(const c of candidates){const o=document.createElement('option');o.value=JSON.stringify([c.id,c.fieldName]);o.textContent=(c.node._meta?.title||c.node.class_type)+' ['+c.id+'] / '+c.fieldName+' = '+String(c.value).slice(0,70);input.append(o);}inputs[key]=field(mappings,label,input);
    }

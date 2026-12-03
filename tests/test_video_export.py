@@ -67,7 +67,8 @@ class ExportSnapshotTests(unittest.TestCase):
         (target / 'output.mp4').write_bytes(b'rendered mp4')
         (target / '.ready').touch()
         handler = Mock(wfile=BytesIO())
-        export.download(handler, self.pid, eid)
+        with patch('media_tools.settings',return_value={'remove_metadata':False}):
+            export.download(handler, self.pid, eid)
         self.assertEqual(handler.wfile.getvalue(), b'rendered mp4')
         self.assertIn('attachment', next(call.args[1] for call in handler.send_header.call_args_list if call.args[0] == 'Content-Disposition'))
         self.assertFalse(target.exists())

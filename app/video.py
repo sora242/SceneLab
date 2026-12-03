@@ -630,6 +630,13 @@ def serve_file(handler, vid, source=False, reference_index=None):
 def serve_path(handler, path, content_type='video/mp4', filename=None):
     if not path.is_file():
         return handler.send_bytes(404, b'Not found', 'text/plain')
+    import media_tools
+    if content_type.startswith('image/'):
+        return handler.send_bytes(200,path.read_bytes(),content_type)
+    if content_type=='video/mp4' and media_tools.settings()['remove_metadata']:
+        filename=filename or path.name
+        try:path=media_tools.clean_video_path(path)
+        except Exception as exc:return handler.send_bytes(500,str(exc).encode('utf-8'),'text/plain; charset=utf-8')
     size = path.stat().st_size
     start, end = 0, size - 1
     header = handler.headers.get('Range')
@@ -657,6 +664,7 @@ def serve_path(handler, path, content_type='video/mp4', filename=None):
     handler.send_header('Content-Type', content_type)
     handler.send_header('Content-Length', str(end - start + 1))
     handler.send_header('Accept-Ranges', 'bytes')
+    handler.send_header('Cache-Control','no-store')
     handler.send_header('Content-Disposition', 'inline; filename="' + (filename or path.name) + '"')
     if header:
         handler.send_header('Content-Range', f'bytes {start}-{end}/{size}')

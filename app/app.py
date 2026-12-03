@@ -7,6 +7,7 @@ import json, time, secrets, threading, urllib.parse, urllib.request, urllib.erro
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import os
+import copy
 import re
 import subprocess
 import exploration
@@ -707,7 +708,7 @@ def parse_json_answer(s):
         raise ValueError("LLMの返答をJSONとして読み取れませんでした: " + s[:500])
 
 
-def call_llm(history, consult=False, character=None, edit_context=None):
+def call_llm(history, consult=False, character=None, edit_context=None, image_references=(), from_edit=False):
     system_text = CONSULT_PROMPT if consult else SYSTEM_PROMPT
     if character:
         system_text += "\n\n【選択中のキャラクター設定】\n"
@@ -715,6 +716,13 @@ def call_llm(history, consult=False, character=None, edit_context=None):
         system_text += "外見・設定メモ: " + (str(character.get("notes", "")).strip() or "未登録") + "\n"
         system_text += "参照画像の登録枚数: " + str(len(character.get("images", []))) + "枚\n"
         system_text += "このキャラクターの外見上の特徴をプロンプトに反映してください。新規生成では参照画像は本人確認・外見参照としてのみ扱い、参照画像の背景、構図、カメラ距離、ポーズ、表情、服装を自動的にコピーしないでください。ユーザーが指定した行動・場面・構図を最優先し、その行動が画像内ではっきり見える具体的な完成プロンプトにしてください。画像モデルへ渡す完成プロンプトでは、名前そのものではなく外見の具体的特徴を記述してください。編集時のみ、ユーザーが変更を指示していない元画像の要素を維持してください。"
+    if image_references:
+        first = 2 if from_edit else 1
+        roles = "、".join(f"<image{index}>：{QWEN_REFERENCE_ROLES[item['role']][0]}" for index, item in enumerate(image_references, first))
+        system_text += "\n\n【画像モデルへ渡す参照画像】" + roles
+        if from_edit:
+            system_text += "。編集元は<image1>です"
+        system_text += "。参照画像の実物は見えていません。ユーザーの指示に必要な画像番号と用途を完成プロンプトに残してください。"
     if edit_context and edit_context.get('rectangle'):
         system_text += (
             "\n\n【今回の編集範囲】ユーザーは元画像上の矩形を選択しています。"
@@ -1177,12 +1185,79 @@ def queue_and_wait(wf, timeout=600, output_node=None, profile=None):
     raise TimeoutError("画像生成の完了待ちがタイムアウトしました。")
 
 
-def generate_qwen_image(prompt, width, height, mode="new", source_image=None, mask_data=None, marked_image_data=None, character=None, profile=None):
+QWEN_REFERENCE_ROLES = {
+    "person": ("人物", "identity and appearance of the person"),
+    "clothing": ("衣装", "clothing and accessories"),
+    "object": ("小物", "appearance of the object"),
+    "background": ("背景", "background and environment"),
+    "style": ("画風", "visual style"),
+    "composition": ("構図・ポーズ", "composition or pose"),
+    "other": ("その他", "details requested by the user"),
+}
+
+
+def parse_qwen_references(value):
+    if value is None:
+        return []
+    if not isinstance(value, list) or len(value) > 4:
+        raise ValueError("追加の参照画像は最大4枚です。")
+    for item in value:
+        if not isinstance(item, dict) or not isinstance(item.get("role"), str) or item["role"] not in QWEN_REFERENCE_ROLES:
+            raise ValueError("参照画像の用途が不正です。")
+        gallery_id, data = item.get("gallery_id"), item.get("image_data")
+        if gallery_id and not data and isinstance(gallery_id, str):
+            _gallery_entry_path(gallery_id)
+        elif not gallery_id and isinstance(data, str) and data.startswith("data:image/png;base64,") and len(data) <= 6_000_000:
+            continue
+        else:
+            raise ValueError("参照画像の形式またはサイズが不正です。")
+    return value
+
+
+def upload_qwen_references(references):
+    names = []
+    for item in references:
+        if item.get("gallery_id"):
+            path = _gallery_entry_path(item["gallery_id"])
+            if not path.is_file():
+                raise ValueError("ギャラリーの参照画像が見つかりません。参照画像を選び直してください。")
+            raw = path.read_bytes()
+        else:
+            raw = base64.b64decode(item["image_data"].split(",", 1)[1], validate=True)
+            if not raw.startswith(b"\x89PNG\r\n\x1a\n"):
+                raise ValueError("参照画像のPNG形式が不正です。")
+        names.append(upload_bytes_to_comfy(raw, f"scenelab_qwen_ref_{len(names) + 1}.png"))
+    return names
+
+
+def qwen_prompt_with_roles(prompt, references, character_count, is_edit):
+    if not references and not is_edit:
+        return qwen_prompt_with_refs(prompt, character_count)
+    if not references and not character_count:
+        return prompt
+    first = 2 if is_edit else 1
+    directions = ["Edit <image1> as requested and preserve its unmodified content."] if is_edit else []
+    for index, item in enumerate(references, first):
+        directions.append(f"Use <image{index}> as a reference only for the {QWEN_REFERENCE_ROLES[item['role']][1]}.")
+    if character_count:
+        slots = ", ".join(f"<image{index}>" for index in range(first + len(references), first + len(references) + character_count))
+        if is_edit:
+            directions.append(f"Use {slots} as identity and appearance references for the same selected character, as directed by the edit request.")
+        else:
+            directions.append(f"Use {slots} only as identity and appearance references for the same selected character. Preserve facial features, hair, and distinctive physical appearance.")
+    suffix = "\n\n" + " ".join(directions)
+    return prompt if prompt.endswith(suffix) else prompt + suffix
+
+
+def generate_qwen_image(prompt, width, height, mode="new", source_image=None, mask_data=None, marked_image_data=None, character=None, profile=None, image_references=()):
     profile = profile or model_registry.get("qwen21_turbo")
     seed = generation_seed(profile)
     source_name = None
     is_edit = bool(source_image and mode in ("full", "inpaint"))
-    char_refs = [] if is_edit else upload_character_refs(character, 4)
+    manual_refs = upload_qwen_references(image_references)
+    char_refs = upload_character_refs(character, 4)
+    prompt = qwen_prompt_with_roles(prompt, image_references, len(char_refs), is_edit)
+    ref_names = manual_refs + char_refs
     if is_edit:
         if mode == "inpaint":
             if not isinstance(marked_image_data, dict) or marked_image_data.get("color") not in ("red", "blue", "green"):
@@ -1202,15 +1277,13 @@ def generate_qwen_image(prompt, width, height, mode="new", source_image=None, ma
             )
         else:
             source_name = upload_bytes_to_comfy(get_previous_image_bytes(source_image), "flashnext_qwen_source.png")
-    else:
-        prompt = qwen_prompt_with_refs(prompt, len(char_refs))
 
     IMAGE_PROMPT.set(prompt)
     if is_edit and profile.get("workflows", {}).get("edit"):
-        wf = image_workflows.build_turbo_edit(prompt, seed, source_name, profile)
+        wf = image_workflows.build_turbo_edit(prompt, seed, source_name, profile, ref_names)
         return queue_and_wait(wf, profile=profile)
 
-    wf, next_id = _qwen_base_nodes(prompt, width, height, seed, char_refs, source_name, profile)
+    wf, next_id = _qwen_base_nodes(prompt, width, height, seed, ref_names, source_name, profile)
 
     if source_name:
         # Qwen Image Edit provides the source-derived latent from TextEncodeQwenImage21.
@@ -1228,9 +1301,21 @@ def generate_qwen_image(prompt, width, height, mode="new", source_image=None, ma
     return queue_and_wait(wf, profile=profile)
 
 
-def generate_image(prompt, width, height, mode="new", source_image=None, mask_data=None, marked_image_data=None, img2img_denoise=0.70, character=None, model="qwen21_turbo", parameter_mode=None, image_batch=None, edit_region=None):
+def generate_image(prompt, width, height, mode="new", source_image=None, mask_data=None, marked_image_data=None, img2img_denoise=0.70, character=None, model="qwen21_turbo", parameter_mode=None, image_batch=None, edit_region=None, image_references=(), profile_override=None):
     IMAGE_PROMPT.set(prompt)
-    profile = model_registry.get(model, parameter_mode or ("edit" if mode in ("full", "inpaint") else "chat"))
+    batch=image_batch if image_batch is not None else MODE_IMAGE_BATCH.get()
+    key=(model,parameter_mode or ('edit' if mode in ('full','inpaint') else 'chat'))
+    frozen=batch.get('generation_profiles',{}).get(key) if batch is not None else None
+    if frozen is None:
+        profile=copy.deepcopy(profile_override) if profile_override is not None else model_registry.get(*key)
+        if batch is not None:
+            frozen={'profile':copy.deepcopy(profile),'character':copy.deepcopy(character),'image_references':copy.deepcopy(image_references)}
+            batch.setdefault('generation_profiles',{})[key]=frozen
+    if frozen is not None:
+        profile=copy.deepcopy(frozen['profile']);character=copy.deepcopy(frozen['character']);image_references=copy.deepcopy(frozen['image_references'])
+
+    if image_references and profile["backend"] != "qwen21":
+        raise ValueError("画像参照はQwen-Image 2.1系で使用できます。")
     if mode != "new" and not profile["capabilities"].get("edit"):
         raise ValueError(profile["label"] + " は新規生成専用です。")
     if mode == "inpaint" and not profile["capabilities"].get("mask_method"):
@@ -1291,7 +1376,7 @@ def generate_image(prompt, width, height, mode="new", source_image=None, mask_da
         if profile["backend"] == "z_image":
             return generate_z_image(prompt, width, height, mode, source_image, mask_data, img2img_denoise, character, profile)
         if profile["backend"] == "qwen21":
-            return generate_qwen_image(prompt, width, height, mode, source_image, mask_data, marked_image_data, character, profile)
+            return generate_qwen_image(prompt, width, height, mode, source_image, mask_data, marked_image_data, character, profile, image_references)
         raise ValueError("未対応の画像モデルです: " + str(model))
 
 def _character_path(character_id):
@@ -1455,15 +1540,16 @@ button.mutedSmall.galleryCopied:hover{background:#2c705a}
   <div id="leftPanelTitle" class="panelTitle">New image</div>
   <div id="generationModelGroup" class="controlGroup modeGroup"><div class="label">画像生成モデル</div><select id="generationModel" class="select"><option value="qwen21_turbo" selected>Qwen-Image-2.1-Turbo</option><option value="z_image_turbo">Z-Image Turbo</option></select><div class="sub">このモードでの画像生成で使用する画像モデルです。</div></div>
   <div id="editModelGroup" class="controlGroup modeGroup hidden"><div class="label">画像編集モデル</div><select id="editModel" class="select"><option value="qwen21_turbo" selected>Qwen-Image-2.1-Turbo</option><option value="z_image_turbo">Z-Image Turbo</option></select><div class="sub">このモードでの画像生成で使用する画像モデルです。</div></div>
-  <div id="countGroup" class="controlGroup modeGroup"><div class="label">生成枚数</div><div class="stepper"><button type="button" id="countMinus">−</button><input id="count" type="number" min="1" step="1" value="1"><button type="button" id="countPlus">＋</button></div><div class="sub">新規生成する枚数です。複数枚の場合は、同じ最終プロンプトでシードだけを変えて生成します。</div></div>
+  <div id="countGroup" class="controlGroup modeGroup"><div class="label">生成枚数</div><div class="stepper"><button type="button" id="countMinus">−</button><input id="count" type="number" min="1" step="1" value="1"><button type="button" id="countPlus">＋</button></div><div class="sub">同じプロンプトで生成します。Seedが自動の場合は画像ごとに変わります。</div></div>
   <div id="sizeGroup" class="controlGroup modeGroup"><div class="label">画像サイズ</div><div class="sizeRow"><input id="width" type="number" aria-label="画像の幅" min="512" max="1536" step="64" value="1024"><span class="x">×</span><input id="height" type="number" aria-label="画像の高さ" min="512" max="1536" step="64" value="1024"></div><div class="presetRow"><button type="button" class="preset" data-w="1024" data-h="1024">1:1</button><button type="button" class="preset" data-w="832" data-h="1216">縦</button><button type="button" class="preset" data-w="1216" data-h="832">横</button></div><div class="sub">新規生成のサイズです。512〜1536px、64px刻みに自動調整します。</div></div>
   <div id="strengthGroup" class="controlGroup modeGroup hidden"><div class="label">img2img 変更強度</div><div class="strengthRow"><input id="editStrength" type="range" min="0.10" max="1.00" step="0.05" value="0.70"><input id="editStrengthValue" class="strengthValue" type="number" min="0.10" max="1.00" step="0.05" value="0.70"></div><div id="strengthHint" class="sub">対応モデルのマスクなし全体編集に使います。範囲指定中は強度1固定です。</div></div>
+  <div id="imageReferenceGroup" class="controlGroup" hidden><button type="button" id="imageReferenceOpen" class="mutedSmall">参照画像</button><div id="imageReferenceSummary" class="sub"></div></div>
   <div id="characterGroup" class="controlGroup modeGroup"><div class="label">使用キャラクター</div><select id="characterSelect" class="select"><option value="">使用しない</option></select><button type="button" id="manageCharacters" class="mutedSmall" style="width:100%;margin-top:8px">キャラクター管理</button><div class="charSelectHint">Qwen系モデル専用。登録した画像を参照して、キャラクターの外見を新規生成に反映します。</div></div>
   <div id="status" class="status"></div>
 </aside>
 <main id="workspace">
   <section id="chatView" class="view active"><div class="chatScroll"><div id="chat" class="chat"><div class="msg assistant">こんにちは！画像について相談することも、そのまま生成することもできます。</div></div></div><div class="composer"><div class="composerInner"><textarea id="input" placeholder="画像生成：AIがプロンプト作成 ／ 最終プロンプトから画像生成：入力文をそのまま使用"></textarea><div class="composerActions"><button id="consult" class="consult">チャット</button><button id="send" class="send" title="LLMでプロンプトを作成して生成">画像生成</button><button id="directSend" class="send" style="width:112px;background:#247c68" title="入力文をLLMに通さず、そのまま画像モデルへ送信">最終プロンプトから画像生成</button></div></div></div></section>
-  <section id="editView" class="view"><div class="editWrap"><div class="editTop"><div><div class="editTitle">画像編集</div><div class="editorHelp">編集したい内容を入力してください。編集専用のチャット履歴を使用します。</div></div></div><div class="stageWrap"><div id="stage" class="stage"><img id="source" alt="編集対象の画像"><canvas id="paint" style="opacity:0.65"></canvas></div></div><div id="regionHelp" class="editorHelp" hidden></div><div class="editControls"><button id="paintToggle" class="secondary">範囲指定：OFF</button><label class="brush">ブラシ <input id="brush" type="range" min="10" max="140" value="48"></label><button id="undoPaint" class="secondary" disabled>ひと塗り戻す</button><button id="clear" class="secondary">範囲指定をクリア</button></div><div class="editComposer"><textarea id="editInput" placeholder="編集内容を入力。例：背景を明るくして / 選択した部分の色を変えて"></textarea><button id="editSend" class="send">生成</button></div></div></section>
+  <section id="editView" class="view"><div class="editWrap"><div class="editTop"><div><div class="editTitle">画像編集</div><div class="editorHelp">編集したい内容を入力してください。編集専用のチャット履歴を使用します。</div></div></div><div class="stageWrap"><div id="stage" class="stage"><img id="source" alt="編集対象の画像"><canvas id="paint" style="opacity:0.65"></canvas></div></div><div id="regionHelp" class="editorHelp" hidden></div><div class="editControls"><button id="paintToggle" class="secondary">範囲指定：OFF</button><label class="brush">ブラシ <input id="brush" type="range" min="10" max="140" value="48"></label><button id="undoPaint" class="secondary" disabled>ひと塗り戻す</button><button id="clear" class="secondary">範囲指定をクリア</button></div><div class="editComposer"><textarea id="editInput" placeholder="編集内容を入力。例：背景を明るくして / 選択した部分の色を変えて"></textarea><div class="editComposerActions"><button id="editSend" class="send">生成</button><button id="editDirectSend" class="send" title="入力文をLLMに通さず、そのまま編集に使用">直接編集</button></div></div></div></section>
   <section id="characterView" class="view"><div class="characterPage"><div class="characterHead"><div><div class="editTitle">キャラクター管理</div><div class="editorHelp">登録したキャラクターはQwen系モデルの新規生成で参照できます。参照画像は1人につき最大4枚です。</div></div><button type="button" id="registerFromSelected" class="primarySmall">選択画像から登録</button></div><div id="characterGrid" class="characterGrid"></div><div id="characterEmpty" class="characterEmpty" style="display:none">まだキャラクターが登録されていません。<br>生成履歴から画像を選び、「選択画像から登録」を押してください。</div><div id="characterDetail" class="characterDetail" style="display:none"></div></div></section>
 </main>
 <aside id="rightPanel"><div class="galleryHeader"><div class="panelTitle" style="margin:0">Images</div><div class="galleryHeaderActions"><button type="button" id="deleteNonFavorites" class="galleryCleanup">★以外を全削除</button><div id="galleryCount" class="galleryCount">0枚</div></div></div><div id="gallery" class="gallery"></div><div id="emptyGallery" class="emptyGallery">生成した画像がここに並びます。<br>画像をクリックすると、大きなプレビューに表示します。編集は「編集へ」から開きます。</div></aside>
@@ -1473,7 +1559,7 @@ button.mutedSmall.galleryCopied:hover{background:#2c705a}
 <div id="characterModal" class="modalBackdrop"><div class="modal"><div class="modalTitle">キャラクター登録</div><div id="registerImageInfo" class="sub">選択した生成画像を保存します。</div><div class="sub">登録した画像はQwen系モデルの新規生成で参照できます。</div><div class="sub">同じキャラクターの、顔が分かる画像・全身画像・横向きの画像などを登録できます。外見を伝えるための参考画像として使われます。</div><img id="registerImagePreview" alt="登録する画像" style="display:block;max-height:180px;max-width:100%;object-fit:contain;border-radius:9px;margin:10px auto;background:#0e1116"><div class="formField"><label for="characterTarget">保存先</label><select id="characterTarget"><option value="__new__">新しいキャラクターを作成</option></select></div><div class="formField"><label for="characterName">キャラクター名</label><input id="characterName" type="text" maxlength="60" placeholder="例：サンプルキャラクター"></div><div class="formField"><label for="characterNotes">外見・設定メモ（任意）</label><div class="sub" id="characterNotesHint">画像生成用のプロンプト作成に使用されます。</div><textarea id="characterNotes" aria-describedby="characterNotesHint" maxlength="1200" placeholder="例：短い髪、青い上着、丸い眼鏡"></textarea></div><div id="characterModalError" class="status"></div><div class="modalActions"><button type="button" id="cancelCharacter" class="mutedSmall">キャンセル</button><button type="button" id="saveCharacter" class="primarySmall">登録する</button></div></div></div>
 <script src="/notifications.js"></script>
 <script>
-const chat=document.getElementById('chat'),input=document.getElementById('input'),consult=document.getElementById('consult'),send=document.getElementById('send'),directSend=document.getElementById('directSend'),editInput=document.getElementById('editInput'),editSend=document.getElementById('editSend'),status=document.getElementById('status');
+const chat=document.getElementById('chat'),input=document.getElementById('input'),consult=document.getElementById('consult'),send=document.getElementById('send'),directSend=document.getElementById('directSend'),editInput=document.getElementById('editInput'),editSend=document.getElementById('editSend'),editDirectSend=document.getElementById('editDirectSend'),status=document.getElementById('status');
 const progressDock=document.getElementById('progressDock'),progressTitle=document.getElementById('progressTitle'),progressDetail=document.getElementById('progressDetail'),progressTime=document.getElementById('progressTime'),progressCancel=document.getElementById('progressCancel');let progressStarted=0,progressTimer=null,cancelAfterCurrent=false;
 function displayDateTime(value){return typeof value==='string'?value.replace(/(\d{4}-\d{2}-\d{2})T(?=\d{2}:\d{2})/,'$1 '):value??'';}
 async function readApiResponse(response){
@@ -1542,7 +1628,7 @@ function showView(name){
  document.getElementById('exploreView').classList.toggle('active',explore);document.getElementById('exploreTab').classList.toggle('active',explore);
  chatView.classList.toggle('active',chatMode);editView.classList.toggle('active',edit);characterView.classList.toggle('active',chars);
  chatTab.classList.toggle('active',chatMode);editTab.classList.toggle('active',edit);characterTab.classList.toggle('active',chars);
- const visibility={generationModelGroup:chatMode||explore||inspire,editModelGroup:edit,countGroup:chatMode,sizeGroup:chatMode||explore||inspire,strengthGroup:edit,characterGroup:chatMode||explore||inspire};
+ const visibility={generationModelGroup:chatMode||explore||inspire,editModelGroup:edit,countGroup:chatMode||edit,sizeGroup:chatMode||explore||inspire,strengthGroup:edit,characterGroup:chatMode||explore||inspire};
  Object.entries(visibility).forEach(([id,on])=>document.getElementById(id)?.classList.toggle('hidden',!on));
  const title=document.getElementById('leftPanelTitle');if(title)title.textContent=inspire?'Inspiration':(explore?'Explore':(chars?'Character':(edit?'Edit':'New image')));
  if(chars)refreshCharacters();
@@ -1623,7 +1709,7 @@ function updateGalleryCopyButton(button,galleryId){
  button.textContent=copied?'✓ コピー済み':'ギャラリーにコピー';
 }
 function refreshGalleryCopyButtons(){document.querySelectorAll('[data-copy-gallery-id]').forEach(button=>updateGalleryCopyButton(button));}
-function addImages(items){if(!items||!items.length)return;emptyGallery.style.display='none';items.forEach((item,idx)=>{totalImages++;const gid=item.info&&item.info.gallery_id;if(gid)galleryItems.set(gid,item);const t=document.createElement('div');t.className='thumb';t.dataset.galleryId=gid||'';t.draggable=!!gid;const im=document.createElement('img');im.src=item.url;im.draggable=false;im.alt=`生成画像${totalImages}`;const no=document.createElement('div');no.className='thumbNo';no.textContent='#'+totalImages;const fav=document.createElement('button');fav.type='button';fav.className='favoriteBadge'+(item.favorite?' on':'');fav.textContent=item.favorite?'★':'☆';fav.title=item.favorite?'お気に入り解除':'お気に入り登録';fav.onclick=async e=>{e.stopPropagation();await setFavorite(item,!item.favorite,fav)};const menu=document.createElement('button');menu.type='button';menu.className='thumbMenu';menu.textContent='⋮';menu.title='生成情報を見る';menu.onclick=e=>{e.stopPropagation();openPromptModal(item)};t.append(im,no,fav,menu);t.onclick=()=>{selectAsSource(item.info,item.url,t,false);status.textContent='画像を選択しました。'};gallery.prepend(t);if(idx===0)selectAsSource(item.info,item.url,t,false)});galleryCount.textContent=totalImages+'枚';refreshGalleryCopyButtons()}
+function addImages(items,{selectLast=false}={}){if(!items||!items.length)return;emptyGallery.style.display='none';items.forEach((item,idx)=>{totalImages++;const gid=item.info&&item.info.gallery_id;if(gid)galleryItems.set(gid,item);const t=document.createElement('div');t.className='thumb';t.dataset.galleryId=gid||'';t.draggable=!!gid;const im=document.createElement('img');im.src=item.url;im.draggable=false;im.alt=`生成画像${totalImages}`;const no=document.createElement('div');no.className='thumbNo';no.textContent='#'+totalImages;const fav=document.createElement('button');fav.type='button';fav.className='favoriteBadge'+(item.favorite?' on':'');fav.textContent=item.favorite?'★':'☆';fav.title=item.favorite?'お気に入り解除':'お気に入り登録';fav.onclick=async e=>{e.stopPropagation();await setFavorite(item,!item.favorite,fav)};const menu=document.createElement('button');menu.type='button';menu.className='thumbMenu';menu.textContent='⋮';menu.title='生成情報を見る';menu.onclick=e=>{e.stopPropagation();openPromptModal(item)};t.append(im,no,fav,menu);t.onclick=()=>{selectAsSource(item.info,item.url,t,false);status.textContent='画像を選択しました。'};gallery.prepend(t);if(idx===(selectLast?items.length-1:0))selectAsSource(item.info,item.url,t,false)});galleryCount.textContent=totalImages+'枚';refreshGalleryCopyButtons()}
 function galleryThumbnails(){return [...gallery.querySelectorAll('.thumb[data-gallery-id]:not([data-gallery-id=""])')];}
 let galleryOrderWrite=Promise.resolve();
 function persistGalleryOrder(){
@@ -1667,7 +1753,7 @@ gallery.addEventListener('drop',async event=>{
  catch{status.textContent='ギャラリーの順番を保存できませんでした。';}
 });
 gallery.addEventListener('dragend',()=>{draggedGalleryThumb=null;clearGalleryDropTarget();});
-async function restoreGallery(){try{const r=await fetch('/api/gallery');const d=await readApiResponse(r);if(!r.ok)throw new Error(d.error||'画像一覧を取得できません');if(d.images&&d.images.length)addImages(d.images);}catch(e){status.textContent='画像一覧の復元に失敗しました：'+e.message}}
+async function restoreGallery(){try{const r=await fetch('/api/gallery');const d=await readApiResponse(r);if(!r.ok)throw new Error(d.error||'画像一覧を取得できません');if(d.images&&d.images.length)addImages(d.images,{selectLast:true});}catch(e){status.textContent='画像一覧の復元に失敗しました：'+e.message}}
 toggle.onclick=()=>{paintEnabled=!paintEnabled;if(!paintEnabled){resetPaint();painting=false;lastPoint=null;}toggle.classList.toggle('active',paintEnabled);toggle.textContent='範囲指定：'+(paintEnabled?'ON':'OFF');canvas.style.pointerEvents=paintEnabled?'auto':'none'};document.getElementById('clear').onclick=resetPaint;canvas.style.pointerEvents='none';
 function pt(e){const r=canvas.getBoundingClientRect();return{x:(e.clientX-r.left)*canvas.width/r.width,y:(e.clientY-r.top)*canvas.height/r.height}}
 function stroke(a,b){const r=canvas.getBoundingClientRect(),scale=canvas.width/r.width;ctx.strokeStyle='rgb(255,70,70)';ctx.lineWidth=Number(brush.value)*scale;ctx.lineCap='round';ctx.lineJoin='round';ctx.beginPath();ctx.moveTo(a.x,a.y);ctx.lineTo(b.x,b.y);ctx.stroke();if(!hasMask){hasMask=true;syncEditStrengthControls();}}
@@ -1773,26 +1859,27 @@ document.getElementById('registerFromSelected').onclick=()=>{if(!currentSourceIn
 async function submit(fromEdit=false,chatAction='generate'){
  const history=fromEdit?editHistory:chatHistory;
  const append=(role,text,badge)=>add(role,text,badge,fromEdit?'edit':'chat');
+ const initial={generation_model:generationModel.value,edit_model:editModel.value,character_id:fromEdit?'':(window.characterForGeneration?window.characterForGeneration():selectedCharacterId),references:structuredClone(window.imageReferenceSettings?.(fromEdit,chatAction)||{}),source:structuredClone(currentSourceInfo),text:(fromEdit?editInput:input).value,count:getCount(),width:snapDim(widthInput),height:snapDim(heightInput),strength:syncStrength(editStrength.value),region:fromEdit&&usesEditRectangle()?structuredClone(editRectangle):null,mask:fromEdit&&!usesEditRectangle()?exportMask():null,marked:fromEdit&&hasMask&&(window.imageModelUsesOutline?.(editModel.value)??editModel.value.startsWith('qwen21'))?exportOutlineImage():null,modelLabel:(fromEdit?editModel:generationModel).selectedOptions[0]?.text||'',rectangle:usesEditRectangle()};
  try{await window.flushParameterSaves?.();}catch(e){status.textContent=e.message;return;}
  if(send.disabled||window.explorationBusy||window.inspirationBusy||window.galleryImportBusy||window.videoBusy){status.textContent='実行中の処理が終わってから実行してください。';return;}
- const direct=!fromEdit&&chatAction==='direct';
+ const direct=chatAction==='direct';
  const box=fromEdit?editInput:input;
- const text=box.value.trim();
- if(!text)return;
- if(fromEdit&&!currentSourceInfo){status.textContent='先に生成履歴の画像をクリックして編集対象を選んでください。';return}
- const count=fromEdit||chatAction==='consult'?1:getCount(),width=snapDim(widthInput),height=snapDim(heightInput);
+ const text=direct?initial.text:initial.text.trim();
+ if(!text.trim())return;
+ if(fromEdit&&!initial.source){status.textContent='先に生成履歴の画像をクリックして編集対象を選んでください。';return}
+ const count=!fromEdit&&chatAction==='consult'?1:initial.count,width=initial.width,height=initial.height;
  if(!fromEdit)saveImageSize();
  box.value='';
  append('user',text+(count>1?`\n（生成枚数: ${count}）`:''));
  const userEntry={role:'user',content:text};
  history.push(userEntry);
  send.disabled=true;directSend.disabled=true;consult.disabled=true;editSend.disabled=true;
- status.textContent=fromEdit?(hasMask?'部分編集用プロンプトを作成しています…':usesEditRectangle()?'編集用プロンプトを作成しています…':'全体編集用プロンプトを作成しています…'):(chatAction==='consult'?'LLMと相談しています…':direct?'入力したプロンプトで画像を生成しています…':'新規生成用プロンプトを作成しています…');
+ status.textContent=fromEdit?(direct?'入力したプロンプトで画像を編集しています…':hasMask?'部分編集用プロンプトを作成しています…':usesEditRectangle()?'編集用プロンプトを作成しています…':'全体編集用プロンプトを作成しています…'):(chatAction==='consult'?'LLMと相談しています…':direct?'入力したプロンプトで画像を生成しています…':'新規生成用プロンプトを作成しています…');
  const progressMode=fromEdit?(hasMask?'部分編集':usesEditRectangle()?'指示による編集':'全体編集'):(chatAction==='consult'?'LLMとの会話':'新規画像生成');
  const progressSize=fromEdit?'':' ｜ '+(window.imageSizeLabel?.(generationModel.value,width,height)??(width+'×'+height));
- const progressModel=fromEdit?editModel.options[editModel.selectedIndex].text:generationModel.options[generationModel.selectedIndex].text;
+ const progressModel=initial.modelLabel;
  cancelAfterCurrent=false;
- const canCancelAfterCurrent=!fromEdit&&chatAction!=='consult'&&count>1;
+ const canCancelAfterCurrent=(fromEdit||chatAction!=='consult')&&count>1;
  progressCancel.classList.toggle('show',!direct||canCancelAfterCurrent);progressCancel.disabled=false;
  progressCancel.textContent=direct?'この1枚の完了後に中止':'中止';
  startProgress(status.textContent,progressMode+' ｜ '+(chatAction==='consult'?'LLM':progressModel)+(chatAction==='consult'?'':(progressSize+(count>1?' ｜ 1/'+count+'枚':''))));
@@ -1835,12 +1922,10 @@ async function submit(fromEdit=false,chatAction='generate'){
    }catch(_e){}finally{stagePollBusy=false}
  },300);
  try{
-  const editRegion=fromEdit&&usesEditRectangle()?editRectangle:null;
-  const mask=fromEdit&&!usesEditRectangle()?exportMask():null;
-  const markedImage=fromEdit&&hasMask&&(window.imageModelUsesOutline?.(editModel.value)??editModel.value.startsWith('qwen21'))?exportOutlineImage():null;
-  // 複数枚の新規生成ではLLMでプロンプトを1回準備し、まず1枚目を生成する。
-  const firstCount=(!fromEdit&&chatAction!=='consult'&&count>1)?1:count;
-  const r=await fetch('/chat',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({progress_id:progressId,cancel_id:direct?undefined:progressId,history,direct_prompt:direct?text:null,mask,edit_region:editRegion,marked_image:markedImage,count:firstCount,width,height,source_image:currentSourceInfo,from_edit:fromEdit,chat_action:chatAction,edit_strength:syncStrength(editStrength.value),selected_character_id:fromEdit?'':(window.characterForGeneration?window.characterForGeneration():selectedCharacterId),generation_model:generationModel.value,edit_model:editModel.value})});
+  const editRegion=initial.region,mask=initial.mask,markedImage=initial.marked;
+  const referenceSettings=initial.references;
+  const firstCount=((fromEdit||chatAction!=='consult')&&count>1)?1:count;
+  const r=await fetch('/chat',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({progress_id:progressId,cancel_id:direct?undefined:progressId,history,direct_prompt:direct?text:null,mask,edit_region:editRegion,marked_image:markedImage,count:firstCount,width,height,source_image:initial.source,from_edit:fromEdit,chat_action:chatAction,edit_strength:initial.strength,selected_character_id:initial.character_id,...referenceSettings,generation_model:initial.generation_model,edit_model:initial.edit_model})});
   const data=await readApiResponse(r);
   if(!r.ok)throw new Error(data.error||'エラー');
   if(data.cancelled){
@@ -1860,13 +1945,13 @@ async function submit(fromEdit=false,chatAction='generate'){
   if(data.images&&data.images.length){addImages(data.images);generatedCount+=data.images.length;shouldReleaseComfy=true;if(fromEdit)showView('edit');}
 
   // 残りは完成するたびに1枚ずつ追加。LLMは再実行しない。
-  if(!fromEdit&&chatAction!=='consult'&&count>1){
+  if((fromEdit||chatAction!=='consult')&&count>1){
     if(!data.final_prompt)throw new Error('最終プロンプトを取得できませんでした。');
     for(let i=2;i<=count;i++){
       if(cancelAfterCurrent)break;
       status.textContent=`画像を生成しています… ${i} / ${count}`;
       updateProgress(`画像を生成しています… ${i} / ${count}`,progressMode+' ｜ '+progressModel+progressSize+' ｜ '+i+'/'+count+'枚');
-      const rr=await fetch('/api/generate-from-prompt',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({prompt:data.final_prompt,image_batch_id:progressId,user_instruction:text,width,height,model:generationModel.value,selected_character_id:window.characterForGeneration?window.characterForGeneration():selectedCharacterId})});
+      const rr=await fetch(fromEdit?'/api/edit-from-prompt':'/api/generate-from-prompt',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({image_batch_id:progressId})});
       const dd=await readApiResponse(rr);
       if(!rr.ok)throw new Error(dd.error||`${i}枚目の生成に失敗しました。`);
       if(dd.image){addImages([dd.image]);generatedCount++;shouldReleaseComfy=true;}
@@ -1899,6 +1984,8 @@ consult.onclick=()=>submit(false,'consult');
 send.onclick=()=>submit(false,'generate');
 directSend.onclick=()=>submit(false,'direct');
 editSend.onclick=()=>submit(true);
+editDirectSend.onclick=()=>submit(true,'direct');
+new MutationObserver(()=>{editDirectSend.disabled=editSend.disabled;}).observe(editSend,{attributes:true,attributeFilter:['disabled']});
 input.addEventListener('keydown',e=>{if(e.key==='Enter'&&(e.ctrlKey||e.metaKey)){e.preventDefault();submit(false,'generate')}});
 refreshCharacters();
 restoreGallery();
@@ -1918,7 +2005,7 @@ for _menu, _capability in (("generationModel", "generate"), ("editModel", "edit"
 HTML = HTML.replace('</head>', '<script src="/region_outline.js"></script></head>')
 HTML = HTML.replace('</body>', '<script src="/model_settings.js"></script><script src="/gallery_select_delete.js"></script></body>')
 HTML = HTML.replace('</head>', '<link rel="stylesheet" href="/studio.css"></head>')
-HTML = HTML.replace('</body>', '<script src="/studio.js"></script></body>')
+HTML = HTML.replace('</body>', '<script src="/studio.js"></script><script src="/image_references.js"></script></body>')
 
 
 
@@ -1992,6 +2079,11 @@ class Handler(BaseHTTPRequestHandler):
         return self.send_bytes(code, json.dumps({"error": message or "操作を受け付けられませんでした。"}, ensure_ascii=False).encode(), "application/json; charset=utf-8")
 
     def send_bytes(self, code, body, ctype):
+        if code==200 and ctype.split(';')[0] in ('image/png','image/jpeg','image/webp'):
+            import media_tools
+            try:body=media_tools.response_image(body,ctype)
+            except Exception as exc:
+                return self.send_bytes(500,json.dumps({'error':str(exc)},ensure_ascii=False).encode(),'application/json; charset=utf-8')
         if getattr(self, "client_disconnected", False):
             return
         if code >= 400:
@@ -2036,7 +2128,7 @@ class Handler(BaseHTTPRequestHandler):
     @request_boundary
     def do_GET(self):
         video_path = urllib.parse.urlsplit(self.path)
-        if video_path.path in ("/video.js", "/video.css", "/video_projects.js", "/video_references.js", "/studio.js", "/studio.css"):
+        if video_path.path in ("/video.js", "/video.css", "/video_projects.js", "/video_references.js", "/studio.js", "/studio.css", "/image_references.js"):
             name = video_path.path[1:]
             mime = "application/javascript" if name.endswith('.js') else "text/css"
             return self.send_bytes(200, (HERE / name).read_bytes(), mime + "; charset=utf-8")
@@ -2131,6 +2223,10 @@ class Handler(BaseHTTPRequestHandler):
                 early = REQUEST_REPLIES.get(rid, {})
                 retry = dict(LLM_RETRY_PROGRESS.get(rid, {}))
             return self.send_bytes(200, json.dumps({"stage": stage, "retry": retry, **{k: v for k, v in early.items() if k in ("reply", "mode")}}, ensure_ascii=False).encode(), "application/json; charset=utf-8")
+        if video_path.path == "/api/media-tools":
+            import media_tools
+            try:return self.send_bytes(200,json.dumps(media_tools.settings()).encode(),'application/json; charset=utf-8')
+            except Exception as exc:return self.send_exception(exc)
         if self.path == "/api/gallery":
             payload = json.dumps({"images": load_gallery()}, ensure_ascii=False).encode()
             return self.send_bytes(200, payload, "application/json; charset=utf-8")
@@ -2156,7 +2252,7 @@ class Handler(BaseHTTPRequestHandler):
         if self.path.startswith("/image?"):
             try:
                 q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
-                p = {k: v[0] for k, v in q.items()}
+                p = {k: v[0] for k, v in q.items() if k != "_media_policy"}
                 with urllib.request.urlopen(comfy_url() + "/view?" + urllib.parse.urlencode(p), timeout=60) as r:
                     return self.send_bytes(200, r.read(), r.headers.get("Content-Type", "image/png"))
             except Exception as e:
@@ -2175,7 +2271,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def handle_post(self):
         global LAST_IMAGE
-        if self.path not in ("/api/video/prompt/input", "/api/video/prompt/create", "/api/video/prompt", "/api/llm/unload", "/api/comfy/unload", "/api/video-projects/export", "/api/video-projects/create", "/api/video-projects/change", "/api/video/generate", "/api/request-cancel", "/api/llm/connection", "/api/llm/models", "/api/comfy/connection", "/api/model-settings", "/chat", "/api/characters", "/api/characters/remove-image", "/api/characters/delete", "/api/gallery/favorite", "/api/gallery/order", "/api/gallery/delete", "/api/gallery/delete-nonfavorites", "/api/generate-from-prompt", "/api/comfy/free", "/api/explore/plan", "/api/explore/generate", "/api/explore/rate", "/api/explore/stop", "/api/explore/delete", "/api/explore/copy-gallery", "/api/explore/reset-scores", "/api/inspire/create", "/api/inspire/groups", "/api/inspire/expand", "/api/inspire/start", "/api/inspire/prepare", "/api/inspire/next", "/api/inspire/stop", "/api/inspire/adopt", "/api/inspire/copy-gallery", "/api/inspire/delete", "/api/gallery/import"):
+        if self.path not in ("/api/edit-from-prompt", "/api/media-tools", "/api/video/prompt/input", "/api/video/prompt/create", "/api/video/prompt", "/api/llm/unload", "/api/comfy/unload", "/api/video-projects/export", "/api/video-projects/create", "/api/video-projects/change", "/api/video/generate", "/api/request-cancel", "/api/llm/connection", "/api/llm/models", "/api/comfy/connection", "/api/model-settings", "/chat", "/api/characters", "/api/characters/remove-image", "/api/characters/delete", "/api/gallery/favorite", "/api/gallery/order", "/api/gallery/delete", "/api/gallery/delete-nonfavorites", "/api/generate-from-prompt", "/api/comfy/free", "/api/explore/plan", "/api/explore/generate", "/api/explore/rate", "/api/explore/stop", "/api/explore/delete", "/api/explore/copy-gallery", "/api/explore/reset-scores", "/api/inspire/create", "/api/inspire/groups", "/api/inspire/expand", "/api/inspire/start", "/api/inspire/prepare", "/api/inspire/next", "/api/inspire/stop", "/api/inspire/adopt", "/api/inspire/copy-gallery", "/api/inspire/delete", "/api/gallery/import"):
             return self.send_bytes(404, b"Not found", "text/plain")
         cancel_token = None
         cancel_id = ""
@@ -2237,6 +2333,9 @@ class Handler(BaseHTTPRequestHandler):
             if self.path == "/api/video-projects/change":
                 result = video_projects.change(body, globals())
                 return self.send_bytes(200, json.dumps(result, ensure_ascii=False).encode(), "application/json; charset=utf-8")
+            if self.path == "/api/media-tools":
+                import media_tools
+                return self.send_bytes(200,json.dumps(media_tools.configure(body)).encode(),'application/json; charset=utf-8')
             if self.path == "/api/video/prompt/input":
                 import video_prompt
                 user,_,_=video_prompt.inputs(body)
@@ -2277,32 +2376,39 @@ class Handler(BaseHTTPRequestHandler):
                 result = release_comfy_vram()
                 payload = json.dumps(result, ensure_ascii=False).encode()
                 return self.send_bytes(200, payload, "application/json; charset=utf-8")
+            if self.path == "/api/edit-from-prompt":
+                batch_id=str(body.get('image_batch_id',''))[:100]
+                with REQUEST_STAGES_LOCK:
+                    entry=REQUEST_REPLIES.get(batch_id)
+                    state=entry.get('edit_state') if entry and time.time()-entry['created']<=3600 else None
+                if not state: raise ValueError('編集の生成設定が見つかりません。もう一度編集を開始してください。')
+                IMAGE_PROMPT.set(state['prompt'])
+                info=generate_image(state['prompt'],state['width'],state['height'],state['mode'],state['source_image'],state['mask'],state['marked_image'],state['strength'],None,state['model'],image_batch=entry['image_batch'],edit_region=state['edit_region'],image_references=state['image_references'],profile_override=state['profile'])
+                metadata={**state['metadata'],'final_prompt':IMAGE_PROMPT.get() or state['prompt'],'created_at':time.strftime('%Y-%m-%dT%H:%M:%S')}
+                try:image=save_gallery_image(info,metadata)
+                except Exception:image={'url':make_image_url(info),'info':info}
+                return self.send_bytes(200,json.dumps({'image':image,'model':state['model']},ensure_ascii=False).encode(),'application/json; charset=utf-8')
             if self.path == "/api/generate-from-prompt":
-                prompt = str(body.get("prompt", "")).strip()
-                if not prompt:
-                    raise ValueError("画像生成プロンプトが空でした。")
-                w = clamp_dimension(body.get("width"), 1024)
-                h = clamp_dimension(body.get("height"), 1024)
-                selected_model = str(body.get("model", "qwen21_turbo"))
-                model_registry.get(selected_model)
-                selected_character = None
-                selected_character_id = str(body.get("selected_character_id", ""))
-                if selected_character_id:
-                    selected_character = get_character(selected_character_id)
-                    if not selected_character:
-                        raise ValueError("選択中のキャラクターが見つかりません。")
+                batch_id=str(body.get('image_batch_id',''))[:100]
+                with REQUEST_STAGES_LOCK:
+                    entry=REQUEST_REPLIES.get(batch_id) if batch_id else None
+                    frozen=entry.get('generation_state') if entry and time.time()-entry['created']<=3600 else None
+                if batch_id and not frozen: raise ValueError('生成設定が見つかりません。もう一度生成を開始してください。')
+                if frozen:
+                    prompt=frozen['prompt'];w=frozen['width'];h=frozen['height'];selected_model=frozen['model'];selected_character=copy.deepcopy(frozen['character'])
+                    options={'image_references':copy.deepcopy(frozen['image_references']),'image_batch':entry['image_batch'],'profile_override':frozen['profile']}
+                else:
+                    prompt=str(body.get('prompt','')).strip()
+                    if not prompt: raise ValueError('画像生成プロンプトが空でした。')
+                    w=clamp_dimension(body.get('width'),1024);h=clamp_dimension(body.get('height'),1024);selected_model=str(body.get('model','qwen21_turbo'));model_registry.get(selected_model)
+                    selected_character=get_character(str(body['selected_character_id'])) if body.get('selected_character_id') else None
+                    if body.get('selected_character_id') and not selected_character: raise ValueError('選択中のキャラクターが見つかりません。')
+                    options={'image_references':parse_qwen_references(body.get('image_references'))}
                 IMAGE_PROMPT.set(prompt)
-                batch_id = str(body.get("image_batch_id", ""))[:100]
-                options = {}
-                if batch_id:
-                    with REQUEST_STAGES_LOCK:
-                        entry = REQUEST_REPLIES.get(batch_id)
-                        if entry and entry["mode"] == "new" and time.time() - entry["created"] <= 3600:
-                            options["image_batch"] = entry["image_batch"]
                 info = generate_image(prompt, w, h, "new", None, None, None, 0.70, selected_character, selected_model, **options)
                 prompt = IMAGE_PROMPT.get() or prompt
                 metadata = {
-                    "user_instruction": str(body.get("user_instruction", "")),
+                    "user_instruction": frozen["metadata"]["user_instruction"] if frozen else str(body.get("user_instruction", "")),
                     "final_prompt": prompt,
                     "model": selected_model,
                     "mode": "new",
@@ -2362,12 +2468,13 @@ class Handler(BaseHTTPRequestHandler):
             from_edit = bool(body.get("from_edit"))
             chat_action = str(body.get("chat_action", "generate")).lower()
             consult_only = (not from_edit and chat_action == "consult")
-            direct_generation = (not from_edit and chat_action == "direct")
+            direct_generation = (chat_action == "direct")
+            request_model=str(body.get('edit_model' if from_edit else 'generation_model','qwen21_turbo'))
+            request_profile=copy.deepcopy(model_registry.get(request_model,'edit' if from_edit else 'chat')) if not consult_only else None
             selected_character = None
             selected_character_id = str(body.get("selected_character_id", ""))
-            # Character references belong to new-image/chat mode only.
-            # Editing is based solely on the selected source image.
-            if not from_edit and selected_character_id:
+            image_references = [] if consult_only else parse_qwen_references(body.get("image_references"))
+            if selected_character_id:
                 selected_character = get_character(selected_character_id)
                 if not selected_character:
                     raise ValueError("選択中のキャラクターが見つかりません。キャラクター一覧を更新してください。")
@@ -2382,7 +2489,7 @@ class Handler(BaseHTTPRequestHandler):
                 direct_prompt = body.get("direct_prompt")
                 if not isinstance(direct_prompt, str) or not direct_prompt.strip():
                     raise ValueError("最終プロンプトを入力してください。")
-                result = {"reply": "入力されたプロンプトをそのまま使用して画像を生成しました。", "prompt": direct_prompt.strip()}
+                result = {"reply": "入力されたプロンプトをそのまま使用して画像を編集しました。" if from_edit else "入力されたプロンプトをそのまま使用して画像を生成しました。", "prompt": direct_prompt}
             else:
                 guide = body.get("marked_image")
                 region_edit = (from_edit and body.get("mask") and
@@ -2392,12 +2499,12 @@ class Handler(BaseHTTPRequestHandler):
                 elif region_edit:
                     if not isinstance(guide, dict) or guide.get("color") not in ("red", "blue", "green"):
                         raise ValueError("範囲指定の色を取得できません。画面を再読み込みしてください。")
-                    result = call_llm(body.get("history", []), character=None, edit_context={"color": guide["color"]})
+                    result = call_llm(body.get("history", []), character=None, edit_context={"color": guide["color"]}, image_references=image_references, from_edit=True)
                 else:
-                    result = call_llm(body.get("history", []), consult=consult_only, character=selected_character)
+                    result = call_llm(body.get("history", []), consult=consult_only, character=None if from_edit else selected_character, image_references=image_references, from_edit=from_edit)
             commit_llm_request()
             reply = str(result.get("reply", ""))
-            prompt = str(result.get("prompt", "")).strip()
+            prompt = str(result.get("prompt", "")) if direct_generation else str(result.get("prompt", "")).strip()
             mask = body.get("mask")
             marked_image = body.get("marked_image")
             count = clamp_count(body.get("count", 1))
@@ -2458,11 +2565,16 @@ class Handler(BaseHTTPRequestHandler):
             IMAGE_PROMPT.set(prompt)
             generated_infos = []
             options = {"image_batch": image_batch} if progress_id or count > 1 else {}
+            if image_references:
+                options["image_references"] = image_references
             if edit_region:
                 options['edit_region'] = edit_region
+            edit_prompt=prompt
+            edit_profile=request_profile if from_edit else None
+            options['profile_override']=request_profile
             for _ in range(count):
                 generated_infos.append(generate_image(prompt, w, h, mode, source_image, mask, marked_image,
-                                                      edit_strength, None if from_edit else selected_character,
+                                                      edit_strength, selected_character,
                                                       selected_model, **options))
             prompt = IMAGE_PROMPT.get() or prompt
             LAST_IMAGE = generated_infos[0] if generated_infos else LAST_IMAGE
@@ -2485,6 +2597,12 @@ class Handler(BaseHTTPRequestHandler):
                 "created_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
                 "character": selected_character.get("name") if selected_character else None
             }
+            if from_edit and progress_id:
+                state={'prompt':edit_prompt,'width':w,'height':h,'mode':mode,'source_image':copy.deepcopy(source_image),'mask':mask,'marked_image':copy.deepcopy(marked_image),'strength':edit_strength,'model':selected_model,'edit_region':copy.deepcopy(edit_region),'image_references':copy.deepcopy(image_references),'profile':edit_profile,'metadata':copy.deepcopy(gallery_metadata)}
+                with REQUEST_STAGES_LOCK: REQUEST_REPLIES[progress_id]['edit_state']=state
+            elif progress_id:
+                state={'prompt':edit_prompt,'width':w,'height':h,'model':selected_model,'character':copy.deepcopy(selected_character),'image_references':copy.deepcopy(image_references),'profile':request_profile,'metadata':copy.deepcopy(gallery_metadata)}
+                with REQUEST_STAGES_LOCK: REQUEST_REPLIES[progress_id]['generation_state']=state
             for info in generated_infos:
                 try:
                     images.append(save_gallery_image(info, gallery_metadata))

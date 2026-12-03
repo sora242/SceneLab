@@ -40,7 +40,7 @@ def _qwen_base_nodes(prompt, width, height, seed, ref_names=None, source_name=No
 
 
 
-def build_turbo_edit(prompt, seed, source_name, profile):
+def build_turbo_edit(prompt, seed, source_name, profile, ref_names=()):
     """Adapt the downloaded official API graph; preserve its sampler/sigmas."""
     import json
     from pathlib import Path
@@ -61,7 +61,13 @@ def build_turbo_edit(prompt, seed, source_name, profile):
     graph['459:451']['inputs']['unet_name'] = profile['files']['diffusion']
     graph['459:453']['inputs']['clip_name'] = profile['files']['text_encoder']
     graph['459:454']['inputs']['vae_name'] = profile['files']['vae']
-    graph['459:474']['inputs']['prompt'] = (add_qwen_upsampler(graph, prompt, profile, 'edit', ['470'])
+    image_nodes = ['470']
+    for index, name in enumerate(ref_names, 2):
+        node_id = f'reference_{index}'
+        graph[node_id] = {'class_type': 'LoadImage', 'inputs': {'image': name, 'upload': 'image'}}
+        graph['459:474']['inputs'][f'images.image_{index}'] = [node_id, 0]
+        image_nodes.append(node_id)
+    graph['459:474']['inputs']['prompt'] = (add_qwen_upsampler(graph, prompt, profile, 'edit', image_nodes)
         if profile.get('upsamplers', {}).get('edit') else prompt)
     # Official default: source-sized latent from the image encoder, no custom canvas.
     graph['459:505']['inputs']['latent_image'] = ['459:474', 2]

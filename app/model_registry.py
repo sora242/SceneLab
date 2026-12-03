@@ -44,6 +44,13 @@ def manage_custom(body, url):
             if model_id not in models or not models[model_id].get('custom'):
                 raise ValueError('追加したモデルだけ削除できます。')
             custom = [m for m in custom if m['id'] != model_id]
+        elif body['action']=='update_workflow_bindings':
+            model=models.get(body.get('id'))
+            if not model or model['backend']!='user_workflow': raise ValueError('追加ワークフローを指定してください。')
+            bindings=body.get('bindings')
+            user_workflows.validate(model['graph'],bindings,model['output_node'])
+            model['bindings']=copy.deepcopy(bindings)
+            custom=[model if m['id']==model['id'] else m for m in custom]
         elif body['action'] == 'add_workflow':
             label = body.get('label')
             if not isinstance(label,str) or not 1 <= len(label.strip()) <= 80:
@@ -97,8 +104,7 @@ def get(model_id, parameter_mode=None):
     model['mode_modifiers'] = copy.deepcopy(override.get('mode_modifiers', {}))
     model['_parameter_mode'] = parameter_mode
     model['image_modifiers'] = model['mode_modifiers'].get(parameter_mode, lora_keywords.defaults(parameter_mode))
-    if model['backend'] != 'user_workflow':
-        model['image_modifiers'] = lora_keywords.validate(model['image_modifiers'], model['backend'])
+    model['image_modifiers'] = lora_keywords.validate(model['image_modifiers'], model['backend'])
     model['mode_parameters'] = copy.deepcopy(override.get('mode_parameters', {}))
     if parameter_mode is not None:
         if parameter_mode not in ('chat', 'edit', 'explore', 'inspire'):
@@ -319,6 +325,7 @@ def save_modifiers(body):
     with LOCK:
         model=get(body.get('id'))
         value=lora_keywords.validate(body['modifiers'], model['backend'])
+        if model['backend']=='user_workflow' and value['negative_prompt'].strip() and not model['bindings'].get('negative_prompt'): raise ValueError('設定画面でネガティブプロンプトの入力先を指定してください。')
         settings=overrides()
         settings.setdefault(model['id'],{}).setdefault('mode_modifiers',{})[mode]=value
         temporary=SETTINGS.with_suffix('.tmp')

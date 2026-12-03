@@ -86,7 +86,10 @@ def download(handler, pid, eid):
             raise RequestBusyError('MP4の書き出しが完了していません。')
         title = re.sub(r'[<>:"/\\|?*\x00-\x1f]', '_', item['project_title']).rstrip('. ')[:100] or 'SceneLab'
         filename = quote(title + '.mp4', safe='')
-        with (target / 'output.mp4').open('rb') as stream:
+        import media_tools
+        source=target/'output.mp4'
+        cleaned=media_tools.clean_video_path(source) if media_tools.settings()['remove_metadata'] else source
+        with cleaned.open('rb') as stream:
             handler.send_response(200)
             handler.send_header('Content-Type', 'video/mp4')
             handler.send_header('Content-Length', str(os.fstat(stream.fileno()).st_size))
@@ -95,6 +98,7 @@ def download(handler, pid, eid):
             handler.end_headers()
             shutil.copyfileobj(stream, handler.wfile, length=1024 * 1024)
             handler.wfile.flush()
+        if cleaned!=source: cleaned.unlink(missing_ok=True)
         shutil.rmtree(target, ignore_errors=True)
 
 

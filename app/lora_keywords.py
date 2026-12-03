@@ -8,8 +8,6 @@ def defaults(mode):
     return dict(keywords='', negative_prompt='', loras=[])
 
 def validate(value, backend):
-    if backend == 'user_workflow':
-        raise ValueError('独自ワークフローはLoRA・キーワードの対象外です。')
     if isinstance(value, dict):
         value = copy.deepcopy(value)
         value.setdefault('negative_prompt', '')  # Settings saved before negative support.
@@ -19,7 +17,7 @@ def validate(value, backend):
         raise ValueError('キーワードは10000文字以内で指定してください。')
     if not isinstance(value['negative_prompt'], str) or len(value['negative_prompt']) > 10000:
         raise ValueError('ネガティブプロンプトは10000文字以内で指定してください。')
-    if value['negative_prompt'].strip() and backend not in ('sdxl', 'anima', 'qwen21'):
+    if value['negative_prompt'].strip() and backend not in ('sdxl', 'anima', 'qwen21','user_workflow'):
         raise ValueError('このモデルのワークフローはネガティブプロンプトに対応していません。')
     if not isinstance(value['loras'], list) or len(value['loras']) > 16:
         raise ValueError('LoRAは16個まで指定できます。')

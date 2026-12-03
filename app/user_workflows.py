@@ -2,7 +2,7 @@
 import copy
 import math
 
-FIELDS = {'prompt': str, 'seed': int, 'width': int, 'height': int}
+FIELDS = {'negative_prompt':str,'prompt': str, 'seed': int, 'width': int, 'height': int}
 
 def validate(graph, bindings, output):
     if not isinstance(graph, dict) or not graph or len(graph) > 2000:
@@ -71,7 +71,12 @@ def check(profile, info):
 def build(profile, prompt, width, height, seed):
     active = validate(profile['graph'], profile['bindings'], profile['output_node'])
     graph = {k:copy.deepcopy(v) for k,v in profile['graph'].items() if k in active}
-    values = dict(prompt=prompt,width=width,height=height,seed=seed)
+    keywords=profile.get('image_modifiers',{}).get('keywords','').strip()
+    values = dict(prompt=prompt+('\n'+keywords if keywords else ''),width=width,height=height,seed=seed)
     for field, (node, name) in profile['bindings'].items():
-        graph[node]['inputs'][name] = values[field]
+        if field=='negative_prompt':
+            extra=profile.get('image_modifiers',{}).get('negative_prompt','').strip()
+            original=graph[node]['inputs'][name]
+            if extra:graph[node]['inputs'][name]=original+('\n' if original else '')+extra
+        else:graph[node]['inputs'][name] = values[field]
     return graph

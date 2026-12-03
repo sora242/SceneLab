@@ -172,6 +172,20 @@
 
 .videoWorkspace #videoProjectStatus{display:none}
 
-.modelSettingsGroup{margin-top:24px}.modelSettingsGroup>h3{font-size:16px;margin:0 0 12px}.modelSettingsGroup>.modelSettingsGrid{margin-top:0;align-items:start}
+.modelSettingsGroup,#mediaToolsSettings{margin-top:24px}.modelSettingsGroup>h3{font-size:16px;margin:0 0 12px}.modelSettingsGroup>.modelSettingsGrid{margin-top:0;align-items:start}
 
 #gallery .thumb.galleryDropBefore{box-shadow:inset 3px 0 var(--studio-accent)}#gallery .thumb.galleryDropAfter{box-shadow:inset -3px 0 var(--studio-accent)}
+#imageReferenceOpen{width:100%}
+.studioImageReferences{width:min(720px,calc(100vw - 32px));max-height:85vh;overflow:auto;padding:16px;color:var(--studio-text);background:var(--studio-panel);border:1px solid var(--studio-line);border-radius:8px}
+.studioImageReferences::backdrop{background:#0009}
+.studioImageReferenceHeader{display:flex;align-items:center;justify-content:space-between;gap:10px}
+.studioImageReferenceHeader h2{margin:0;font-size:16px}
+.studioImageReferenceList,.studioImageReferenceGallery{display:grid;grid-template-columns:repeat(auto-fill,minmax(112px,1fr));gap:8px}
+.studioImageReferenceGallery{max-height:220px;overflow:auto;margin-bottom:12px}
+.studioImageReferenceGallery[hidden]{display:none}
+.studioImageReferenceGallery button{padding:4px}
+.studioImageReferenceCard{display:flex;flex-direction:column;gap:6px;padding:6px;border:1px solid var(--studio-line);border-radius:4px}
+.studioImageReferenceCard img,.studioImageReferenceGallery img{width:100%;height:84px;object-fit:contain;background:var(--studio-inset)}
+.studioImageReferenceCharacter{display:grid;gap:6px;margin:14px 0 8px;padding-top:12px;border-top:1px solid var(--studio-line);font-size:13px}
+
+.editComposerActions{display:flex;flex-direction:column;gap:6px;align-self:flex-end;flex-shrink:0}.editComposerActions #editDirectSend{background:transparent;color:var(--studio-accent);border:1px solid #487e70}.editComposerActions #editDirectSend:hover{background:#66c7b012}
